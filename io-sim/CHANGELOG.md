@@ -47,16 +47,34 @@
   its target, e.g. by writing a `TVar` the target is blocked on.  This can
   multiply the number of explored schedules, e.g. when timeouts fire while
   their actions wait in STM transactions which other threads wake up.
-  * Added `explorationRacyByLabel` with two combinators
-    - `withRacyMainThread` - make all threads part of schedule exploration
-    - `withRacyByLabel` - select which threads are part of schedule exploration
-      based on thread labels.  For it one must use one of `forkLabelledIO`,
-      `asyncLabelled`, `withAsyncLabelled` or similar functions from `MonadFork`
-      and `MonadAsync` type classes.
-    - `controlSimTrace` now takes the `racyByLabel` callback, when replaying
-      a `ScheduleControl` you must use the same `racyByLabel`.
+* Added `explorationRacyByLabel` with two combinators
+  - `withRacyMainThread` - make all threads part of schedule exploration
+  - `withRacyByLabel` - select which threads are part of schedule exploration
+    based on thread labels.  For it one must use one of `forkLabelledIO`,
+    `asyncLabelled`, `withAsyncLabelled` or similar functions from `MonadFork`
+    and `MonadAsync` type classes.
+  - `controlSimTrace` now takes the `racyByLabel` callback, when replaying
+    a `ScheduleControl` you must use the same `racyByLabel`.
 * Added regression tests for `registerDelayCancellable` that check timer cleanup
   when a delay is cancelled or the worker handling a long delay is killed.
+* `IOSimPOR` explores the race between interrupting a thread blocked in
+  `throwTo`, which cancels its `throwTo`, and the target checking its pending
+  async exceptions, when it unmasks, blocks while interruptible, or
+  terminates: if the target is first, the exception is raised (or the thrower
+  is woken up, if the target terminates).  Before, if the interrupt ran first,
+  the other order was never explored.
+* `IOSimPOR` explores the race between a `throwTo` and every step of its
+  target, except a step which the `throwTo` woke up.  In programs which throw
+  a lot, this explores more schedules.  Before, a `throwTo` raced only with
+  steps which had an effect, and one of the two orders was never explored
+  when a step without effects changed what the exception
+  did: when the step entered `mask_`, installed or left a handler, or
+  terminated the thread; when it unmasked, or terminated while masked, since
+  a `throwTo` which would block raises a pending exception of the thrower
+  instead; or when the
+  `throwTo` ran first and the step raised the exception, only unwinding to
+  a handler.  In particular, when the action of a `timeout`
+  finished when the timeout fired, only the timeout was explored.
 
 ## 1.11.0.0
 
