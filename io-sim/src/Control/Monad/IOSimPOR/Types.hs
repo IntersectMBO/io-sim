@@ -6,7 +6,7 @@ module Control.Monad.IOSimPOR.Types
   , forkEffect
   , throwToEffect
   , wakeupEffects
-  , cancelsPendingEffects
+  , cancelsPendingEffect
   , checksPendingEffect
   , onlyReadEffect
   , racingEffects
@@ -100,8 +100,8 @@ throwToEffect tid = mempty{ effectThrows = [tid] }
 wakeupEffects :: [IOSimThreadId] -> Effect
 wakeupEffects tids = mempty{effectWakeup = Set.fromList tids}
 
-cancelsPendingEffects :: [IOSimThreadId] -> Effect
-cancelsPendingEffects tids = mempty{effectCancelsPending = Set.fromList tids}
+cancelsPendingEffect :: IOSimThreadId -> Effect
+cancelsPendingEffect tid = mempty{effectCancelsPending = Set.singleton tid}
 
 checksPendingEffect :: IOSimThreadId -> Effect
 checksPendingEffect tid = mempty{effectChecksPending = Set.singleton tid}
