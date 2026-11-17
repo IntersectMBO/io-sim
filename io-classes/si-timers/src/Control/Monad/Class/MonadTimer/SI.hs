@@ -20,6 +20,7 @@ module Control.Monad.Class.MonadTimer.SI
 import Control.Concurrent.Class.MonadSTM
 import Control.Exception (assert)
 import Control.Monad.Class.MonadFork
+import Control.Monad.Class.MonadThrow (MonadThrow, bracket)
 import Control.Monad.Class.MonadTime.SI
 import Control.Monad.Class.MonadTimer qualified as MonadTimer
 import Control.Monad.Class.MonadTimer.NonStandard (TimeoutState (..))
@@ -185,10 +186,16 @@ defaultRegisterDelay newTimeout awaitTimeout d = do
 -- for delays smaller than what `Int` can represent (especially on systems which
 -- support native timer manager).
 --
+-- A delay larger than what `Int` can represent is awaited by a forked thread,
+-- in chunks, each one using a new timeout.  The thread cancels the timeout of
+-- the current chunk when it exits: when the delay is cancelled, or when the
+-- thread is killed by an asynchronous exception.
+--
 defaultRegisterDelayCancellable :: forall m timeout.
                                    ( MonadFork m
                                    , MonadMonotonicTime m
                                    , MonadSTM m
+                                   , MonadThrow m
                                    )
                                 => NonStandard.NewTimeout    m timeout
                                 -> NonStandard.ReadTimeout   m timeout
@@ -204,7 +211,7 @@ defaultRegisterDelayCancellable newTimeout readTimeout cancelTimeout _awaitTimeo
     maxDelay :: DiffTime
     maxDelay = microsecondsAsIntToDiffTime maxBound
 
-defaultRegisterDelayCancellable newTimeout _readTimeout _cancelTimeout awaitTimeout d = do
+defaultRegisterDelayCancellable newTimeout _readTimeout cancelTimeout awaitTimeout d = do
     -- current time
     c <- getMonotonicTime
     -- timeout state
@@ -219,39 +226,45 @@ defaultRegisterDelayCancellable newTimeout _readTimeout _cancelTimeout awaitTime
     maxDelay :: DiffTime
     maxDelay = microsecondsAsIntToDiffTime maxBound
 
+    -- Each chunk is awaited inside `bracket`, which cancels the chunk's
+    -- timeout `t` when `atomically` returns, or when it is interrupted by an
+    -- asynchronous exception.  Otherwise, when the delay is cancelled, `t`
+    -- would stay registered until it fires.  Cancelling `t` after it fired is
+    -- harmless, since it is not shared.
     go :: TVar m TimeoutState
        -> Time
        -> Time
        -> m ()
     go v c u | u `diffTime` c >= maxDelay = do
-      t <- newTimeout maxBound
-      ts <- atomically $ do
-        (readTVar v >>= \case
-           a@TimeoutCancelled -> return a
-           TimeoutFired       -> error "registerDelayCancellable: invariant violation!"
-           TimeoutPending     -> retry)
-        `orElse`
-        -- the overall timeout is still pending when 't' fires
-        (awaitTimeout t $> TimeoutPending)
+      ts <- bracket (newTimeout maxBound) cancelTimeout $ \t ->
+        atomically $
+          (readTVar v >>= \case
+             a@TimeoutCancelled -> return a
+             TimeoutFired       -> error "registerDelayCancellable: invariant violation!"
+             TimeoutPending     -> retry)
+          `orElse`
+          -- the overall timeout is still pending when 't' fires
+          (awaitTimeout t $> TimeoutPending)
       case ts of
         TimeoutPending -> do
           c' <- getMonotonicTime
           go v c' u
         _ -> return ()
 
-    go v c u = do
-      t <- newTimeout (diffTimeToMicrosecondsAsInt $ u `diffTime` c)
-      atomically $ do
-        ts <- (readTVar v >>= \case
-                 a@TimeoutCancelled -> return a
-                 TimeoutFired       -> error "registerDelayCancellable: invariant violation!"
-                 TimeoutPending     -> retry)
-              `orElse`
-              -- the overall timeout fires when 't' fires
-              (awaitTimeout t $> TimeoutFired)
-        case ts of
-          TimeoutFired -> writeTVar v TimeoutFired
-          _            -> return ()
+    go v c u =
+      bracket (newTimeout (diffTimeToMicrosecondsAsInt $ u `diffTime` c))
+              cancelTimeout $ \t ->
+        atomically $ do
+          ts <- (readTVar v >>= \case
+                   a@TimeoutCancelled -> return a
+                   TimeoutFired       -> error "registerDelayCancellable: invariant violation!"
+                   TimeoutPending     -> retry)
+                `orElse`
+                -- the overall timeout fires when 't' fires
+                (awaitTimeout t $> TimeoutFired)
+          case ts of
+            TimeoutFired -> writeTVar v TimeoutFired
+            _            -> return ()
 
 
 -- | Like 'GHC.Conc.registerDelay' but safe on 32-bit systems.  When the delay

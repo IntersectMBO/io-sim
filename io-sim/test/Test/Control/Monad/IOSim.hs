@@ -253,6 +253,12 @@ tests =
         prop_registerDelayCancellable_IOSim
     , testProperty "registerDelayCancellable (IO impl)"
         prop_registerDelayCancellable_IO
+    , testProperty "registerDelayCancellable cleanup (IOSim impl)"
+        prop_registerDelayCancellable_cleanup_IOSim
+    , testProperty "registerDelayCancellable cleanup (IO impl)"
+        prop_registerDelayCancellable_cleanup_IO
+    , testProperty "registerDelayCancellable kill (IO impl)"
+        prop_registerDelayCancellable_kill
     ]
   , testGroup "MonadSTM"
     [ testGroup "flushTQueue"
@@ -1769,6 +1775,111 @@ prop_registerDelayCancellable_IO =
         readTimeout
         cancelTimeout
         awaitTimeout
+
+
+-- | Once the delay is cancelled, none of the timers created by
+-- `registerDelayCancellable` fires, i.e. all of them were cancelled.
+--
+prop_registerDelayCancellable_cleanup
+    :: (forall s. DiffTime -> IOSim s (STM (IOSim s) TimeoutState, IOSim s ()))
+    -- ^ implementation
+    -> DelayWithCancel
+    -> Property
+prop_registerDelayCancellable_cleanup _ (DelayWithCancel _ Nothing) =
+    -- nothing to check if the delay is not cancelled
+    property True
+prop_registerDelayCancellable_cleanup registerDelayCancellableImpl
+                                      (DelayWithCancel delay (Just cancelDelay)) =
+    let trace = runSimTrace sim
+    in case traceResult True trace of
+      Left err -> counterexample (ppTrace trace)
+                . counterexample (show err)
+                $ False
+      Right cancelTime ->
+        let firedAfterCancel = [ (t, tmid)
+                               | (t, _, _, EventTimerFired tmid) <- traceEvents trace
+                               , t > cancelTime
+                               ]
+        in counterexample (ppTrace trace)
+         . counterexample ("timers fired after cancellation: " ++ show firedAfterCancel)
+         $ null firedAfterCancel
+  where
+    sim :: IOSim s Time
+    sim = do
+      (_, cancelTimeout_) <- registerDelayCancellableImpl delay
+      threadDelay cancelDelay
+      cancelTimeout_
+      cancelTime <- getMonotonicTime
+      -- wait past the original deadline: a timer which was not cancelled
+      -- would fire in the meantime
+      threadDelay (delay + 1)
+      return cancelTime
+
+prop_registerDelayCancellable_cleanup_IOSim, prop_registerDelayCancellable_cleanup_IO
+    :: DelayWithCancel -> Property
+
+prop_registerDelayCancellable_cleanup_IOSim =
+    prop_registerDelayCancellable_cleanup registerDelayCancellable
+
+prop_registerDelayCancellable_cleanup_IO =
+    prop_registerDelayCancellable_cleanup $
+      defaultRegisterDelayCancellable
+        (newTimeout . microsecondsAsIntToDiffTime)
+        readTimeout
+        cancelTimeout
+        awaitTimeout
+
+
+-- | Killing the worker forked by `defaultRegisterDelayCancellable` cancels
+-- its pending timer before it fires.
+--
+prop_registerDelayCancellable_kill :: Positive Int -> Int -> Property
+prop_registerDelayCancellable_kill (Positive d) k =
+    k < d ==>
+    let trace = runSimTrace sim
+    in case traceResult True trace of
+      Left err -> counterexample (ppTrace trace)
+                . counterexample (show err)
+                $ False
+      Right killRequestedAt ->
+        let firedAfterRequest = [ (t, tmid)
+                                | (t, _, _, EventTimerFired tmid) <- traceEvents trace
+                                , t > killRequestedAt
+                                ]
+        in counterexample (ppTrace trace)
+         . counterexample ("timers fired after the kill request: " ++ show firedAfterRequest)
+         $ null firedAfterRequest
+  where
+    maxDelay :: DiffTime
+    maxDelay = microsecondsAsIntToDiffTime maxBound
+
+    -- the delay is larger than `maxDelay`, so it is awaited by a forked
+    -- thread, in two chunks; the thread is killed in the first chunk if
+    -- `k < 0`, otherwise in the second one.
+    delay, killDelay :: DiffTime
+    delay     = maxDelay + microsecondsAsIntToDiffTime d
+    killDelay = maxDelay + microsecondsAsIntToDiffTime k
+
+    sim :: IOSim s Time
+    sim = do
+      -- `newTimeout` is only called by the delay thread
+      delayThread <- newTVarIO Nothing
+      let newTimeout' us = do
+            tid <- myThreadId
+            atomically $ writeTVar delayThread (Just tid)
+            newTimeout (microsecondsAsIntToDiffTime us)
+      _ <- defaultRegisterDelayCancellable
+             newTimeout' readTimeout cancelTimeout awaitTimeout delay
+      threadDelay killDelay
+      -- `killThread` can advance simulated time while waiting for delivery.
+      killRequestedAt <- getMonotonicTime
+      readTVarIO delayThread >>= \case
+        Nothing  -> error "prop_registerDelayCancellable_kill: no delay thread"
+        Just tid -> killThread tid
+      -- wait past the original deadline: a timer which was not cancelled
+      -- would fire in the meantime
+      threadDelay (delay + 1)
+      return killRequestedAt
 
 -- | Test that 'flushTQueue' empties the queue in `IO`.
 prop_flushTQueueEmpties_IO :: Property

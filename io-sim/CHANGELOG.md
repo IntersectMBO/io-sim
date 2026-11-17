@@ -55,6 +55,8 @@
       and `MonadAsync` type classes.
     - `controlSimTrace` now takes the `racyByLabel` callback, when replaying
       a `ScheduleControl` you must use the same `racyByLabel`.
+* Added regression tests for `registerDelayCancellable` that check timer cleanup
+  when a delay is cancelled or the worker handling a long delay is killed.
 
 ## 1.11.0.0
 
