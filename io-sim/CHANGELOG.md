@@ -11,7 +11,8 @@
 * The trace returned by `controlSimTrace` no longer contains
   `TraceRacesFound`; only `exploreSimTrace` uses them.  `traceEvents` stopped
   at the first one, so it returned only a prefix of the trace.
-  `selectTraceRaces` returns `[]` for such traces now.
+  `selectTraceRaces` returns `[]` for such traces now; it is deprecated, and
+  will be removed in a future release.
 
 ### Non-breaking changes
 

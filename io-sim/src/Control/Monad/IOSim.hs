@@ -162,6 +162,8 @@ selectTraceEvents' fn =
               []
     . traceSelectTraceEvents fn
 
+{-# DEPRECATED selectTraceRaces
+    "It always returns [] on traces from io-sim, and will be removed in a future release" #-}
 selectTraceRaces :: SimTrace a -> [ScheduleControl]
 selectTraceRaces = go
   where
