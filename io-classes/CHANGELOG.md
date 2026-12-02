@@ -27,7 +27,18 @@ These function allow to a precise control over which threads are part of
 * `withAsyncWithUnmask` and `withAsyncOnWithUnmask` for `IOSim` are now
   matching the masking state of the `IO` instances.
 
-### Non-breaking change
+* `defaultRegisterDelayCancellable` requires `MonadThrow`.
+
+### Non-breaking changes
+
+* `registerDelayCancellable` (the `IO` instance, and
+  `defaultRegisterDelayCancellable`): for delays larger than what `Int` can
+  represent, the forked thread cancels its internal timeout when the delay is
+  cancelled, or when the thread is killed by an asynchronous exception.
+  With GHC's native timer API, this unregisters the pending timer, which
+  previously stayed registered until expiry. On Windows and other targets using
+  the `GHC.Conc.registerDelay` fallback, cancellation sets a flag and leaves
+  the timer registered until expiry.
 
 ## 1.11.0.0
 
