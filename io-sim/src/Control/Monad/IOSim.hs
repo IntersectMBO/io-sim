@@ -104,6 +104,7 @@ import Data.Set qualified as Set
 import Data.Typeable (Typeable)
 
 import Data.List.Trace (Trace (..))
+import Data.List.Trace qualified as Trace
 
 import Control.Exception (SomeAsyncException (..), throw)
 
@@ -161,6 +162,8 @@ selectTraceEvents' fn =
               []
     . traceSelectTraceEvents fn
 
+{-# DEPRECATED selectTraceRaces
+    "It always returns [] on traces from io-sim, and will be removed in a future release" #-}
 selectTraceRaces :: SimTrace a -> [ScheduleControl]
 selectTraceRaces = go
   where
@@ -562,7 +565,7 @@ exploreSimTrace optsf mainAction k =
       -- ALERT!!! Impure code: readRaces must be called *after* we have
       -- finished with trace.
       let (readRaces, trace0) = detachTraceRaces (explorationDebugLevel opts)
-                              $ controlSimTrace
+                              $ controlSimTrace_
                                   (explorationStepTimelimit opts)
                                   control
                                   (explorationRacyByLabel opts)
@@ -677,14 +680,17 @@ replaySimTrace :: forall a test. (Testable test)
                -> Property
 replaySimTrace opts mainAction control k =
   let (_,trace) = detachTraceRaces (explorationDebugLevel opts) $
-                  controlSimTrace (explorationStepTimelimit opts)
-                                  control
-                                  (explorationRacyByLabel opts)
-                                  mainAction
+                  controlSimTrace_ (explorationStepTimelimit opts)
+                                   control
+                                   (explorationRacyByLabel opts)
+                                   mainAction
   in property (k trace)
 
 -- | Run a simulation using a given schedule.  This is useful to reproduce
 -- failing cases without exploring the races.
+--
+-- The trace does not contain 'TraceRacesFound': discovered schedules are only
+-- used by 'exploreSimTrace'.
 --
 controlSimTrace :: forall a.
                    Maybe Int
@@ -700,6 +706,22 @@ controlSimTrace :: forall a.
                 -- ^ a simulation to run
                 -> SimTrace a
 controlSimTrace limit control racyByLabel main =
+    Trace.filter (\case SimRacesFound {} -> False
+                        _                -> True)
+  $ controlSimTrace_ limit control racyByLabel main
+
+-- | Like 'controlSimTrace', but the trace contains 'TraceRacesFound', the
+-- schedules which 'exploreSimTrace' explores next.
+--
+-- An internal function.
+--
+controlSimTrace_ :: forall a.
+                    Maybe Int
+                 -> ScheduleControl
+                 -> (Maybe ThreadLabel -> Bool)
+                 -> (forall s. IOSim s a)
+                 -> SimTrace a
+controlSimTrace_ limit control racyByLabel main =
     runST (IOSimPOR.controlSimTraceST limit control racyByLabel main)
 
 --
