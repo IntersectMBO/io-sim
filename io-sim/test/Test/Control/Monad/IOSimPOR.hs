@@ -76,6 +76,15 @@ tests =
       , testProperty "writer runs first"
           (unit_throwTo_races_with_wakeup True)
       ]
+    , testGroup "controlSimTrace"
+      [ testProperty "no TraceRacesFound"  unit_controlSimTrace_no_races_found
+      , testProperty "endless simulation"  unit_controlSimTrace_endless_simulation
+      ]
+    , testGroup "exploreSimTrace"
+      [ testProperty "no TraceRacesFound"  unit_exploreSimTrace_no_races_found
+      , testProperty "replay: no TraceRacesFound"
+                                           unit_exploreSimTrace_replay_no_races_found
+      ]
     -- , testProperty "propPermutations" propPermutations
     ]
   , testGroup "IO simulator properties"
@@ -517,13 +526,26 @@ exploreSimResults :: Ord a
                   => (forall s. IOSim s a)
                   -> (Set a -> Property)
                   -> Property
-exploreSimResults sim k = ioProperty $ do
+exploreSimResults sim = exploreSimResultsWith sim (\_ _ -> property True)
+
+
+-- | Like `exploreSimResults`, but also check each explored schedule, given the
+-- previous and the current trace, like the callback of `exploreSimTrace`.
+--
+exploreSimResultsWith :: Ord a
+                      => (forall s. IOSim s a)
+                      -> (Maybe (SimTrace a) -> SimTrace a -> Property)
+                      -> (Set a -> Property)
+                      -> Property
+exploreSimResultsWith sim checkSchedule k = ioProperty $ do
     r <- newIORef Set.empty
     return $
            exploreSimTrace id sim
-             (\_ trace -> case traceResult False trace of
-                 Right a -> ioProperty (modifyIORef' r (Set.insert a) $> True)
-                 Left e  -> counterexample (show e) False)
+             (\passing trace ->
+                    checkSchedule passing trace
+               .&&. case traceResult False trace of
+                      Right a -> ioProperty (modifyIORef' r (Set.insert a) $> True)
+                      Left e  -> counterexample (show e) False)
       -- `.&&.` checks all the explored schedules before the results
       .&&. ioProperty (k <$> readIORef r)
 
@@ -604,6 +626,85 @@ prop_explore_endless_simulation (Positive (Small finalTime)) =
 
     sim :: forall s. IOSim s Void
     sim = withAsync thread wait
+
+
+-- | The trace does not contain `TraceRacesFound`, and `traceEvents` returns all
+-- its events.
+--
+noTraceRacesFound :: SimTrace a -> Property
+noTraceRacesFound trace =
+    counterexample (ppTrace_ trace) $
+         counterexample "TraceRacesFound in the trace"
+           (null [ () | SimRacesFound {} <- Trace.toList trace ])
+    .&&. [ s | (_, _, _, EventSay s) <- traceEvents trace ]
+         === selectTraceEventsSay' trace
+
+
+-- | `controlSimTrace` does not return `TraceRacesFound`.  `traceEvents` stops
+-- at the first one, so it missed the events which follow it.  The
+-- `threadDelay` makes the simulation emit one in the middle of the trace.
+--
+unit_controlSimTrace_no_races_found :: Property
+unit_controlSimTrace_no_races_found = once $
+         noTraceRacesFound trace
+    .&&. selectTraceEventsSay' trace === ["before", "after"]
+  where
+    trace :: SimTrace ()
+    trace = controlSimTrace Nothing ControlDefault (const True) $ do
+      say "before"
+      threadDelay 1
+      say "after"
+
+
+-- | `controlSimTrace` returns the trace of a non-terminating simulation lazily.
+--
+unit_controlSimTrace_endless_simulation :: Property
+unit_controlSimTrace_endless_simulation = once $
+    within 10000000 $ -- 10 seconds
+      length (take 100 (traceEvents trace)) === 100
+  where
+    trace :: SimTrace Void
+    trace = controlSimTrace Nothing ControlDefault (const True)
+          $ forever (threadDelay 1)
+
+
+-- | Two racy threads write the same `TVar`, and the main thread returns its
+-- value after a `threadDelay`, which makes the simulation emit
+-- `TraceRacesFound` in the middle of the trace.
+--
+racingWrites :: IOSim s Int
+racingWrites = do
+    exploreRaces
+    v <- newTVarIO 0
+    _ <- forkIO $ atomically $ writeTVar v 1
+    _ <- forkIO $ atomically $ writeTVar v 2
+    threadDelay 1
+    x <- readTVarIO v
+    say (show x)
+    return x
+
+
+-- | `exploreSimTrace` does not pass `TraceRacesFound` to its callback, neither
+-- in the current nor in the previous trace.  Both orders of the writes are
+-- explored, so the previous trace is checked too.
+--
+unit_exploreSimTrace_no_races_found :: Property
+unit_exploreSimTrace_no_races_found = once $
+    exploreSimResultsWith racingWrites
+      (\passing trace ->
+             counterexample "previous trace"
+               (maybe (property True) noTraceRacesFound passing)
+        .&&. noTraceRacesFound trace)
+      (=== Set.fromList [1, 2])
+
+
+-- | `exploreSimTrace` does not pass `TraceRacesFound` to its callback when it
+-- replays a schedule.
+--
+unit_exploreSimTrace_replay_no_races_found :: Property
+unit_exploreSimTrace_replay_no_races_found = once $
+    exploreSimTrace (withReplay ControlDefault) racingWrites $ \_ trace ->
+      noTraceRacesFound trace
 
 --
 -- IOSim reused properties

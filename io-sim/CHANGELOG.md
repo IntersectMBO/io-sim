@@ -8,6 +8,10 @@
   a `timeout` action finishes after the timeout fired (#269).  Replaying
   a `ScheduleControl` recorded with an earlier version might fail with
   "Thread step out of sync", or might not reproduce the same schedule.
+* The trace returned by `controlSimTrace` no longer contains
+  `TraceRacesFound`; only `exploreSimTrace` uses them.  `traceEvents` stopped
+  at the first one, so it returned only a prefix of the trace.
+  `selectTraceRaces` returns `[]` for such traces now.
 
 ### Non-breaking changes
 

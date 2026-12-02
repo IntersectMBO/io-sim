@@ -1407,8 +1407,9 @@ data ExplorationOptions = ExplorationOptions{
     -- level 1: show simulation trace with discovered schedules
     -- level 2: show simulation trace with discovered schedules and races
     --
-    -- NOTE: discovered schedules & races are not exposed to the user in the
-    -- callback of `exploreSimTrace` or in the output of `controlSimTrace`.
+    -- NOTE: discovered schedules (`TraceRacesFound`) are not exposed to the
+    -- user in the callback of `exploreSimTrace` or in the output of
+    -- `controlSimTrace`, but races are (`EventRaces` events).
     explorationRacyByLabel   :: Maybe ThreadLabel -> Bool
     -- ^ Whenever we fork a new thread we call `explorationRacyByLabel` with the
     -- label of the forked thread.  For this you must use one of the
