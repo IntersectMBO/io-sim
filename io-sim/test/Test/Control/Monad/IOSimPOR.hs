@@ -557,7 +557,6 @@ unit_throwTo_races_with_wakeup writerFirst =
     -- returns whether the blocked transaction committed
     experiment :: IOSim s Bool
     experiment = do
-      exploreRaces
       flag      <- newTVarIO False
       committed <- newTVarIO False
       t <- async $ mask_ $ atomically $ do
@@ -619,7 +618,6 @@ unit_cancelled_throwTo_races_with_check checkPoint targetFirst =
     -- returns whether the `throwTo` of `A` was cancelled
     experiment :: IOSim s Bool
     experiment = do
-      exploreRaces
       resA <- newTVarIO Nothing
       aVar <- newEmptyTMVarIO
       v    <- newTVarIO False
@@ -752,7 +750,6 @@ unit_cancelled_throwTo_checked_by_timeout =
     -- was cancelled
     experiment :: IOSim s (Bool, Bool)
     experiment = do
-      exploreRaces
       done <- newTVarIO False
       resA <- newTVarIO Nothing
       t <- forkIO $ do
@@ -821,7 +818,6 @@ unit_throwTo_races_with_target_step handled targetFirst =
     -- returns whether the thread wrote
     experiment :: IOSim s Bool
     experiment = do
-      exploreRaces
       written <- newTVarIO False
       forkTargetAndThrower targetFirst $
         (if handled then handle (\DivideByZero -> return ()) else id) $ do
@@ -879,7 +875,6 @@ unit_throwTo_races_with_handler targetFirst =
     -- returns which handler caught the exception
     experiment :: IOSim s String
     experiment = do
-      exploreRaces
       caughtBy <- newTVarIO "none"
       let catchAs name =
             handle (\DivideByZero -> atomically (writeTVar caughtBy name))
@@ -958,7 +953,6 @@ unit_throwTo_races_with_unmask targetFirst =
     -- returns what the target and the thrower raised
     experiment :: IOSim s (Either String (), Either String ())
     experiment = do
-      exploreRaces
       resTarget  <- newEmptyTMVarIO
       resThrower <-
         -- masked until it unmasks at time 1
@@ -991,13 +985,12 @@ unit_throwTo_races_with_masked_termination targetFirst =
     -- returns what the thrower raised
     experiment :: IOSim s (Either String ())
     experiment = do
-      exploreRaces
       resThrower <-
         -- masked until it terminates at time 1
         forkTargetAndPendingThrower targetFirst $ \_unmask ->
           threadDelay 1
-      -- the main thread runs before racy threads: if it returned at time 1,
-      -- the simulation would end before the last step of the target
+      -- the simulation ends when the main thread returns: if it returned at
+      -- time 1, a schedule could end before the last step of the target
       threadDelay 2
       atomically (readTMVar resThrower)
 
@@ -1019,7 +1012,6 @@ unit_throwTo_races_with_output targetFirst =
   where
     experiment :: IOSim s ()
     experiment = do
-      exploreRaces
       forkTargetAndThrower targetFirst $ do
         threadDelay 1
         say "done"
@@ -1030,8 +1022,8 @@ unit_throwTo_races_with_output targetFirst =
     output _ = selectTraceEventsSay'
 
 
--- | Explore the schedules of a simulation, and check the set of results of all
--- the explored schedules.
+-- | Explore the schedules of a simulation, in which all threads are racy, and
+-- check the set of results of all the explored schedules.
 --
 exploreSimResults :: Ord a
                   => (forall s. IOSim s a)
@@ -1039,19 +1031,46 @@ exploreSimResults :: Ord a
                   -> Property
 exploreSimResults sim = exploreSimOutcomes sim const
 
--- | Explore the schedules of a simulation, and check the set of outcomes of
--- all the explored schedules: what @outcome@ returns for the result and the
--- trace of each.
+-- | Like `exploreSimResults`, but the main thread is racy only if the first
+-- argument is `True`.  If it is `False`, the simulation runs after
+-- `exploreRaces`: the steps of the main thread never start a race, but the
+-- threads which it forks, and those which fire its timers, are racy.
+--
+exploreSimResults' :: Ord a
+                   => Bool
+                   -- ^ whether the main thread is racy
+                   -> (forall s. IOSim s a)
+                   -> (Set a -> Property)
+                   -> Property
+exploreSimResults' mainRacy sim = exploreSimOutcomes' mainRacy sim const
+
+-- | Explore the schedules of a simulation, in which all threads are racy, and
+-- check the set of outcomes of all the explored schedules: what @outcome@
+-- returns for the result and the trace of each.
 --
 exploreSimOutcomes :: Ord b
                    => (forall s. IOSim s a)
                    -> (a -> SimTrace a -> b)
                    -> (Set b -> Property)
                    -> Property
-exploreSimOutcomes sim outcome k = ioProperty $ do
+exploreSimOutcomes = exploreSimOutcomes' True
+
+-- | Like `exploreSimOutcomes`, but the main thread is racy only if the first
+-- argument is `True`, see `exploreSimResults'`.
+--
+exploreSimOutcomes' :: Ord b
+                    => Bool
+                    -- ^ whether the main thread is racy
+                    -> (forall s. IOSim s a)
+                    -> (a -> SimTrace a -> b)
+                    -> (Set b -> Property)
+                    -> Property
+exploreSimOutcomes' mainRacy sim outcome k = ioProperty $ do
     r <- newIORef Set.empty
     return $
-           exploreSimTrace id sim
+           exploreSimTrace
+             (if mainRacy then withRacyMainThread else id)
+             (unless mainRacy exploreRaces >> sim)
              (\_ trace -> case traceResult False trace of
                  Right a -> ioProperty $
                    atomicModifyIORef' r ((,True) . Set.insert (outcome a trace))
@@ -1752,8 +1771,8 @@ prop_stacked_timeouts timeout0 timeout1 actionDuration =
              | otherwise
              = InnerTimeout
 
--- | Like `prop_stacked_timeouts`, but the timeouts run in a forked thread, so
--- that their steps are racy: all the predicted results must be explored, also
+-- | Like `prop_stacked_timeouts`, but all threads are racy, including the one
+-- which runs the timeouts: all the predicted results must be explored, also
 -- when the action finishes when a timeout fires, or when both timeouts fire at
 -- the same time.
 --
@@ -1767,8 +1786,7 @@ prop_stacked_timeouts_explored timeout0 timeout1 actionDuration =
       $ results === Set.fromList predicted
   where
     experiment :: IOSim s TimeoutResult
-    experiment = do
-      exploreRaces
+    experiment =
       async (stackedTimeouts timeout0 timeout1 actionDuration) >>= wait
 
     predicted :: [TimeoutResult]
@@ -1779,9 +1797,6 @@ prop_stacked_timeouts_explored timeout0 timeout1 actionDuration =
 -- it waits for a response which arrives at the deadline.  IOSimPOR must
 -- explore both results.
 --
--- `timeout` runs in a forked thread, so that the steps of the timed thread
--- are racy: the steps of the main thread never start a race.
---
 unit_timeout_tie :: Bool -- ^ whether the action waits for a response
                  -> Property
 unit_timeout_tie response =
@@ -1791,7 +1806,6 @@ unit_timeout_tie response =
   where
     experiment :: IOSim s (Maybe ())
     experiment = do
-      exploreRaces
       if response
         then do
           v <- newTVarIO False
@@ -1804,19 +1818,19 @@ unit_timeout_tie response =
 
 -- | A `registerDelay` timer fires when a thread, whose `threadDelay` ends at
 -- the same time, reads its `TVar`: the thread can see it fired or not.
--- IOSimPOR must explore both, also when the main thread reads it: its steps
--- never start a race, but the step which fires the timer does.
+-- IOSimPOR must explore both, also when the main thread reads it.  The main
+-- thread is not racy, so its steps never start a race, but the step which
+-- fires the timer does.
 --
 unit_registerDelay_tie :: Bool -- ^ whether the main thread reads the `TVar`
                        -> Property
 unit_registerDelay_tie inMain =
-    once $ exploreSimResults experiment $ \results ->
+    once $ exploreSimResults' False experiment $ \results ->
       counterexample ("explored results: " ++ show (Set.toList results)) $
       results === Set.fromList [False, True]
   where
     experiment :: IOSim s Bool
     experiment = do
-      exploreRaces
       v <- registerDelay 1
       let reader = threadDelay 1 >> readTVarIO v
       if inMain then reader else async reader >>= wait
@@ -1826,13 +1840,12 @@ unit_registerDelay_tie inMain =
 unit_newTimeout_tie :: Bool -- ^ whether the main thread reads the timeout
                     -> Property
 unit_newTimeout_tie inMain =
-    once $ exploreSimResults experiment $ \results ->
+    once $ exploreSimResults' False experiment $ \results ->
       counterexample ("explored results: " ++ show (Set.toList results)) $
       results === Set.fromList [TimeoutPending, TimeoutFired]
   where
     experiment :: IOSim s TimeoutState
     experiment = do
-      exploreRaces
       t <- newTimeout 1
       let reader = threadDelay 1 >> atomically (readTimeout t)
       if inMain then reader else async reader >>= wait
@@ -1849,13 +1862,11 @@ unit_cancelTimeout_tie =
     -- returns whether the timeout fired
     experiment :: IOSim s Bool
     experiment = do
-      exploreRaces
       t <- newTimeout 1
       c <- async $ threadDelay 1 >> cancelTimeout t
       fired <- atomically (awaitTimeout t)
-      -- the canceller runs after the main thread is woken up, in the default
-      -- schedule: if the main thread returned, the simulation would end
-      -- before the canceller ran, and its race would not be explored
+      -- the simulation ends when the main thread returns: if it did not wait,
+      -- a schedule in which it runs first would end before the canceller ran
       wait c
       return fired
 
@@ -1937,7 +1948,6 @@ unit_timer_thread_ids =
 
     experiment :: IOSim s (IOSimThreadId, IOSimThreadId)
     experiment = do
-      exploreRaces
       v <- newTVarIO (0 :: Int)
       _ <- registerDelay 1
       let creator = registerDelay 1 >> atomically (modifyTVar' v succ)
