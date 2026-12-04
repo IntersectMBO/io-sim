@@ -197,30 +197,40 @@ data TimerCompletionInfo s =
      | TimerRegisterDelay !IOSimThreadId !(TVar s Bool)
      -- ^ `registerDelay` timer, fired by the given thread, see
      -- `forkTimerThreads`.
-     | TimerThreadDelay !IOSimThreadId !TimeoutId
-     -- ^ `threadDelay` timer run by `IOSimThreadId` which was assigned the given
-     -- `TimeoutId` (only used to report in a trace).
+     | TimerThreadDelay !IOSimThreadId !TimeoutId !StepId VectorClock
+     -- ^ `threadDelay` timer of the given thread, which was assigned the given
+     -- `TimeoutId`.  It is fired in the given step (see `forkTimerThreads`),
+     -- after the step which created the timer, whose vector clock is given.
      | TimerTimeout !IOSimThreadId !TimeoutId !(TMVar (IOSim s) IOSimThreadId)
      -- ^ `timeout` timer run by `IOSimThreadId` which was assigned the given
      -- `TimeoutId` (only used to report in a trace).
 
--- | The id of the thread which fires the next `newTimeout` or `registerDelay`
--- timer which the given thread creates, see `forkTimerThreads`.  It is racy if
--- the thread which creates the timer is.
+-- | The id of the thread which fires a timer which the given thread creates,
+-- see `forkTimerThreads`.  It is racy if the thread which creates the timer
+-- is.
 --
--- It is made of the id of that thread and the number of the timer among the
--- ones which it created (`threadNextTimerTId`).  Like the id of a forked
--- thread, it depends only on the steps of the thread which created the timer,
--- not on the order in which threads run, so it is the same in every schedule.
--- It is not the id of a child, so it does not change the ids of the threads
--- which that thread forks later.
+-- It is made of the id of that thread and a number: for a `newTimeout` or
+-- `registerDelay` timer, the number of the timer among the ones which that
+-- thread created, from 1 (`threadNextTimerTId`); for a `threadDelay` timer, 0.
+-- A thread sleeps in one `threadDelay` at a time, so the threads which fire
+-- its `threadDelay` timers can share an id: then vector clocks get one entry
+-- for all of them, rather than one for each timer.  Each of them runs one
+-- step, numbered by the step of the sleeping thread which created the timer.
 --
-timerThreadId :: Thread s a -> IOSimThreadId
-timerThreadId Thread { threadId, threadRacy, threadNextTimerTId = n } =
+-- Like the id of a forked thread, it depends only on the steps of the thread
+-- which created the timer, not on the order in which threads run, so it is the
+-- same in every schedule.  It is not the id of a child, so it does not change
+-- the ids of the threads which that thread forks later.
+--
+timerThreadId :: Thread s a
+              -> Int -- ^ the number of the timer
+              -> IOSimThreadId
+timerThreadId Thread { threadId, threadRacy } n =
     case threadId of
       RacyThreadId is      -> timerId is
       ThreadId     is      -> timerId is
-      -- a thread which fires a timer only writes the timer's `TVar`
+      -- a thread which fires a timer only writes the timer's `TVar`, or wakes
+      -- up the thread which sleeps in a `threadDelay`
       RacyTimerThreadId {} -> firesATimer
       TimerThreadId {}     -> firesATimer
   where
@@ -641,7 +651,8 @@ schedule thread@Thread{
                           RacyThreadId i       -> ClockId i
                           ThreadId i           -> ClockId i
                           -- a thread which fires a timer only writes the
-                          -- timer's `TVar`
+                          -- timer's `TVar`, or wakes up the thread which
+                          -- sleeps in a `threadDelay`
                           RacyTimerThreadId {} -> firesATimer
                           TimerThreadId {}     -> firesATimer
               where
@@ -692,7 +703,8 @@ schedule thread@Thread{
                             False
         modifySTRef (tvarVClock tvar) (leastUpperBoundVClock vClock)
         let !expiry  = d `addTime` time
-            !timer   = TimerRegisterDelay (timerThreadId thread) tvar
+            !timer   = TimerRegisterDelay (timerThreadId thread (threadNextTimerTId thread))
+                                          tvar
             !timers' = IPSQ.insert (coerce nextTmid) expiry timer timers
             !thread' = thread { threadControl      = ThreadControl (k tvar) ctl
                               , threadNextTimerTId = succ (threadNextTimerTId thread)
@@ -714,12 +726,36 @@ schedule thread@Thread{
 
       ThreadDelay d k -> do
         let expiry  = d `addTime` time
-            timers' = IPSQ.insert (coerce nextTmid) expiry (TimerThreadDelay tid nextTmid) timers
+            timer   = TimerThreadDelay tid nextTmid (timerThreadId thread 0, tstep) vClock
+            timers' = IPSQ.insert (coerce nextTmid) expiry timer timers
             thread' = thread { threadControl = ThreadControl (Return ()) (DelayFrame nextTmid k ctl) }
         trace <- deschedule (Blocked BlockedOnDelay) thread'
                             simstate { timers   = timers',
                                        nextTmid = succ nextTmid }
         return (SimPORTrace time tid tstep tlbl (EventThreadDelay nextTmid expiry) trace)
+
+      -- The step of a thread which fires a `threadDelay` timer, see
+      -- `forkTimerThreads`.  The thread which slept may no longer sleep in
+      -- that `threadDelay`: an exception may have interrupted it, if it came
+      -- first.
+      WakeUpFromDelay tid' tmid k -> do
+        let sleeps = case Map.lookup tid' threads of
+              Just Thread { threadStatus  = ThreadBlocked BlockedOnDelay,
+                            threadControl = ThreadControl _ (DelayFrame tmid' _ _) }
+                -> tmid' == tmid
+              _ -> False
+            (unblocked, simstate')
+              | sleeps    = unblockThreads False vClock [tid'] simstate
+              | otherwise = ([], simstate)
+            thread' = thread { threadControl = ThreadControl k ctl,
+                               threadEffect  = effect <> wakeupEffects unblocked }
+        trace <- schedule thread' simstate'
+        -- the delay fired only if it woke up the thread
+        return $ (if sleeps
+                    then SimPORTrace time tid' (-1) (Just "thread delay timer")
+                                     (EventThreadDelayFired tmid)
+                    else id)
+               $ SimPORTrace time tid tstep tlbl (EventUnblocked unblocked) trace
 
       -- we treat negative timers as cancelled ones; for the record we put
       -- `EventTimerCreated` and `EventTimerCancelled` in the trace; This differs
@@ -740,7 +776,7 @@ schedule thread@Thread{
         modifySTRef (tvarVClock tvar) (leastUpperBoundVClock vClock)
         let expiry  = d `addTime` time
             t       = Timeout tvar nextTmid
-            timer   = Timer (timerThreadId thread) tvar
+            timer   = Timer (timerThreadId thread (threadNextTimerTId thread)) tvar
             timers' = IPSQ.insert (coerce nextTmid) expiry timer timers
             thread' = thread { threadControl      = ThreadControl (k t) ctl
                              , threadNextTimerTId = succ (threadNextTimerTId thread)
@@ -1419,13 +1455,7 @@ reschedule simstate@SimState{ threads, timers, curTime = time, races } =
 
       Just (tmids, time', fired, timers') -> assert (time' >= time) $ do
 
-        let wakeupThreadDelay = [ (tid, tmid) | TimerThreadDelay tid tmid <- fired ]
-            -- TODO: the vector clock below cannot be right, can it?
-            !simstate'        =
-                snd . unblockThreads False bottomVClock (fst `fmap` wakeupThreadDelay)
-              $ simstate
-
-            -- For each 'timeout' action where the timeout has fired, start a
+        let -- For each 'timeout' action where the timeout has fired, start a
             -- new thread to execute throwTo to interrupt the action.
             !timeoutExpired = [ (tid, tmid, lock)
                               | TimerTimeout tid tmid lock <- fired ]
@@ -1433,7 +1463,7 @@ reschedule simstate@SimState{ threads, timers, curTime = time, races } =
         -- all open races will be completed and reported at this time
         !simstate'' <- forkTimerThreads (zip tmids fired)
                    =<< forkTimeoutInterruptThreads timeoutExpired
-                                                   simstate' { races = noRaces }
+                                                   simstate { races = noRaces }
         !trace <- reschedule simstate'' { curTime = time'
                                         , timers  = timers' }
         let traceEntries =
@@ -1445,9 +1475,9 @@ reschedule simstate@SimState{ threads, timers, curTime = time, races } =
                   ++ [ ( time', ThreadId [-1], -1, Just "register delay timer"
                        , EventThreadForked tid')
                      | TimerRegisterDelay tid' _ <- fired ]
-                  ++ [ ( time', tid, -1, Just "thread delay timer"
-                       , EventThreadDelayFired tmid)
-                     | (tid, tmid) <- wakeupThreadDelay ]
+                  ++ [ ( time', ThreadId [-1], -1, Just "thread delay timer"
+                       , EventThreadForked tid')
+                     | TimerThreadDelay _ _ (tid', _) _ <- fired ]
                   ++ [ ( time', tid, -1, Just "timeout timer"
                        , EventTimeoutFired tmid)
                      | (tid, tmid, _) <- timeoutExpired ]
@@ -1585,22 +1615,26 @@ forkTimeoutInterruptThreads timeoutExpired simState =
               )
 
 
--- | Fork a thread for each fired `newTimeout` or `registerDelay` timer.  The
--- thread writes the `TVar` of the timer, which wakes up the threads blocked on
--- it.
+-- | Fork a thread for each fired `newTimeout`, `registerDelay` or
+-- `threadDelay` timer.  The thread writes the `TVar` of the timer, which wakes
+-- up the threads blocked on it, or wakes up the thread which sleeps in the
+-- `threadDelay`.
 --
 -- The thread is racy if the thread which created the timer is (see
--- `timerThreadId`): then its write races with the steps of other threads which
--- access the `TVar` at this time, e.g. of a thread which reads it when its
--- `threadDelay` ends at the same time, so either order is explored.
+-- `timerThreadId`): then its step races with the steps of other threads at
+-- this time which access the `TVar`, e.g. of a thread which reads it when its
+-- own `threadDelay` ends, or which throw to the thread which sleeps, so either
+-- order is explored.
 --
 -- These threads run before any other thread (see `RunQueue`): in the default
 -- schedule, the timers fire before the other threads run at this time.
 --
 -- The threads report that the timer fired (`EventTimerFired`,
--- `EventRegisterDelayFired`) only when they do fire it: a `newTimeout` timer
--- may have been cancelled by a step which comes first.  They report it in the
--- step after the transaction which writes the `TVar`.
+-- `EventRegisterDelayFired`, `EventThreadDelayFired`) only when they do fire
+-- it: a `newTimeout` timer may have been cancelled, and the thread which sleeps
+-- in a `threadDelay` may have been interrupted, by a step which comes first.
+-- `newTimeout` and `registerDelay` timers report it in the step after the
+-- transaction which writes the `TVar`.
 --
 forkTimerThreads :: forall s a.
                     [(TimeoutId, TimerCompletionInfo s)]
@@ -1611,20 +1645,26 @@ forkTimerThreads fired simState = foldlM forkTimerThread simState fired
     forkTimerThread :: SimState s a
                     -> (TimeoutId, TimerCompletionInfo s)
                     -> ST s (SimState s a)
-    forkTimerThread st (tmid, Timer tid var) =
-      fork st tid "timer" var $
-        atomicallyThenEmit (EventTimerFired tmid) $ do
-          x <- readTVar var
-          case x of
-            TimeoutPending   -> writeTVar var TimeoutFired >> return True
-            TimeoutFired     -> error "MonadTimer(Sim): invariant violation"
-            TimeoutCancelled -> return False
-    forkTimerThread st (tmid, TimerRegisterDelay tid var) =
-      fork st tid "register delay timer" var $
-        atomicallyThenEmit (EventRegisterDelayFired tmid) $
-          writeTVar var True >> return True
-    forkTimerThread st (_, TimerThreadDelay {}) = return st
-    forkTimerThread st (_, TimerTimeout {})     = return st
+    forkTimerThread st (tmid, Timer tid var) = do
+      vClock <- readSTRef (tvarVClock var)
+      return $ fork st (tid, 0) "timer" vClock
+             $ atomicallyThenEmit (EventTimerFired tmid) $
+                readTVar var >>= \case
+                  TimeoutPending   -> writeTVar var TimeoutFired >> return True
+                  TimeoutFired     -> error "MonadTimer(Sim): invariant violation"
+                  TimeoutCancelled -> return False
+
+    forkTimerThread st (tmid, TimerRegisterDelay tid var) = do
+      vClock <- readSTRef (tvarVClock var)
+      return $ fork st (tid, 0) "register delay timer" vClock
+             $ atomicallyThenEmit (EventRegisterDelayFired tmid) $
+                writeTVar var True >> return True
+
+    forkTimerThread st (_, TimerThreadDelay tid tmid stepId vClock) =
+      return $ fork st stepId "thread delay timer" vClock
+             $ WakeUpFromDelay tid tmid (Return ())
+
+    forkTimerThread st (_, TimerTimeout {}) = return st
 
     -- Run the transaction, then emit the event if it returns `True`.
     --
@@ -1640,15 +1680,17 @@ forkTimerThreads fired simState = foldlM forkTimerThread simState fired
         if wrote then EmitEvent ev (Return ())
                  else Return ()
 
+
     fork :: SimState s a
-         -> IOSimThreadId
+         -> StepId
+         -- ^ the id of the thread, and the number of its step
          -> ThreadLabel
-         -> TVar s b
+         -> VectorClock
+         -- ^ the vector clock of the step which created the timer: the timer
+         -- fires after it
          -> SimA s ()
-         -> ST s (SimState s a)
-    fork st@SimState { runqueue, threads } tid label var action = do
-      -- the timer fires after the step which created it
-      vClock <- readSTRef (tvarVClock var)
+         -> SimState s a
+    fork st@SimState { runqueue, threads } (tid, step) label vClock action =
       let thread = Thread { threadId      = tid,
                             threadControl = ThreadControl action ForkFrame,
                             threadStatus  = ThreadRunning,
@@ -1659,16 +1701,19 @@ forkTimerThreads fired simState = foldlM forkTimerThread simState fired
                             threadNextTId = 1,
                             threadNextTimerTId
                                           = 1,
-                            threadStep    = 0,
-                            threadVClock  = insertVClock tid 0 vClock,
+                            threadStep    = step,
+                            threadVClock  = insertVClock tid step vClock,
                             threadPendingVClock
                                           = bottomVClock,
                             threadEffect  = mempty,
                             threadWaitsOn = Set.empty,
                             threadRacy    = isRacyThreadId tid
                           }
-      return st { runqueue = insertThread thread runqueue,
-                  threads  = Map.insert tid thread threads }
+      in -- the thread which fired the previous `threadDelay` timer of the
+         -- same thread terminated: timers fire when no thread is runnable
+         assert (tid `Map.notMember` threads)
+         st { runqueue = insertThread thread runqueue,
+              threads  = Map.insert tid thread threads }
 
 
 data TimeoutLock s =

@@ -149,8 +149,14 @@ tests =
                                               (unit_newTimeout_tie True)
       , testProperty "newTimeout fires when it is cancelled"
                                               unit_cancelTimeout_tie
+      , testProperty "threadDelay fires only if it was not interrupted"
+                                              unit_threadDelay_fired_event
       , testProperty "newTimeout fires only if it was not cancelled"
                                               unit_newTimeout_fired_event
+      , testProperty "threadDelay ends when a forked thread is thrown to"
+                                              (unit_threadDelay_tie False)
+      , testProperty "threadDelay ends when the main thread is thrown to"
+                                              (unit_threadDelay_tie True)
       , testProperty "timers fire first in the default schedule"
                                               unit_timers_fire_first
       , testProperty "timer thread ids do not depend on the schedule"
@@ -1536,8 +1542,12 @@ unit_async_4 =
     selectTraceSay trace === ["child", "handler", "child done", "parent done"]
 
 
+-- If the child wakes up first, it is masked, so the exception is raised in
+-- `atomically retry`, which is interruptible.  If the exception comes first, it
+-- interrupts `threadDelay`, which is interruptible too, and kills the child.
 unit_async_5 =
-  exploreSimTrace withRacyMainThread
+  once $
+  exploreSimOutcomes
                   (do tid <- forkIO $ mask_ $
                                do
                                  say "child"
@@ -1552,8 +1562,12 @@ unit_async_5 =
                       throwTo tid DivideByZero
                       threadDelay 1
                       say "parent done"
-                  ) $ \_ trace ->
-    selectTraceSay trace === ["child", "child masked", "handler", "child done", "parent done"]
+                  ) (\_ trace -> selectTraceSay trace) $ \outcomes ->
+    counterexample ("explored outcomes: " ++ show (Set.toList outcomes)) $
+    outcomes === Set.fromList
+                   [ ["child", "child masked", "handler", "child done", "parent done"]
+                   , ["child", "parent done"]
+                   ]
 
 
 unit_async_6 =
@@ -1870,6 +1884,42 @@ unit_cancelTimeout_tie =
       wait c
       return fired
 
+-- | A thread sleeps in `threadDelay` inside `mask_`, and another thread throws
+-- to it when the delay ends.  The trace reports that the delay fired only in
+-- the schedules in which the thread woke up, not when the exception
+-- interrupted the delay first.
+--
+unit_threadDelay_fired_event :: Property
+unit_threadDelay_fired_event =
+    once $ exploreSimOutcomes experiment outcome $ \results ->
+      counterexample ("explored results: " ++ show (Set.toList results)) $
+      results === Set.fromList [(True, True), (False, False)]
+  where
+    -- returns whether the thread woke up, and its id
+    experiment :: IOSim s (Bool, IOSimThreadId)
+    experiment = do
+      woke <- newTVarIO False
+      -- if the thread wakes up, it is masked, so it records it before the
+      -- exception is raised
+      t <- forkIO $ handle (\(ErrorCall _) -> return ()) $ mask_ $ do
+        threadDelay 1
+        atomically (writeTVar woke True)
+      _ <- forkIO $ threadDelay 1 >> throwTo t (ErrorCall "thrown")
+      threadDelay 2
+      a <- readTVarIO woke
+      return (a, t)
+
+    -- whether the thread woke up, and whether the trace reports that its
+    -- delay fired
+    outcome :: (Bool, IOSimThreadId)
+            -> SimTrace (Bool, IOSimThreadId)
+            -> (Bool, Bool)
+    outcome (a, t) trace =
+      ( a
+      , not $ null [ () | (_, tid, _, EventThreadDelayFired _) <- traceEvents trace
+                        , tid == t ]
+      )
+
 -- | A `newTimeout` timer is cancelled when it expires.  The trace reports that
 -- the timer fired only in the schedules in which the thread which fires it
 -- writes its `TVar`, not when it was cancelled first.
@@ -1896,6 +1946,44 @@ unit_newTimeout_fired_event =
       )
       where
         events = traceEvents trace
+
+-- | A thread sleeps in `threadDelay` inside `mask_`, and another thread throws
+-- to it when the delay ends.  If the exception comes first, it interrupts
+-- `threadDelay`, which is interruptible.  If the thread wakes up first, it is
+-- masked, so the exception is raised after it unmasks.  IOSimPOR must explore
+-- both, also when the main thread sleeps.  The main thread is not racy, so its
+-- steps never start a race, but the step which wakes it up does.
+--
+unit_threadDelay_tie :: Bool -- ^ whether the main thread sleeps
+                     -> Property
+unit_threadDelay_tie inMain =
+    once $ exploreSimResults' False experiment $ \results ->
+      counterexample ("explored results: " ++ show (Set.toList results)) $
+      results === Set.fromList [False, True]
+  where
+    -- returns whether the thread woke up before the exception was raised
+    experiment :: IOSim s Bool
+    experiment = do
+      woke <- newTVarIO False
+      let sleeper =
+            handle (\(_ :: ArithException) -> return ()) $ do
+              mask_ $ do
+                threadDelay 1
+                atomically (writeTVar woke True)
+              -- if the exception did not interrupt the first `threadDelay`, it
+              -- is raised when `mask_` ends, or in this one
+              threadDelay 1
+      if inMain
+        then do
+          tid <- myThreadId
+          _ <- forkIO (threadDelay 1 >> throwTo tid DivideByZero)
+          sleeper
+        else do
+          a <- async sleeper
+          threadDelay 1
+          throwTo (asyncThreadId a) DivideByZero
+          wait a
+      readTVarIO woke
 
 -- | In the default schedule, `registerDelay` and `newTimeout` timers fire
 -- before the other threads run at that time, as in `IOSim`, even before the

@@ -10,7 +10,7 @@
   "Thread step out of sync", or might not reproduce the same schedule.
 * `IOSimThreadId` has two new constructors, `TimerThreadId` and
   `RacyTimerThreadId`: the ids of the threads which `IOSimPOR` runs to fire
-  `registerDelay` and `newTimeout` timers.
+  `registerDelay`, `newTimeout` and `threadDelay` timers.
 
 ### Non-breaking changes
 
@@ -91,6 +91,19 @@
   `TimerThreadId is n` (`RacyTimerThreadId is n` when racy), the same in
   every schedule.  Traces show it as `Timer [is]#n` (`Timer {is}#n`), with
   label "timer" or "register delay timer".
+* `IOSimPOR`: when a `threadDelay` ends, a thread of its own wakes up the
+  sleeping thread, and it is racy if the sleeping thread is.  So IOSimPOR
+  explores both orders of the wake-up and, for example, a `throwTo` to the
+  sleeping thread at the same time: if the `throwTo` comes first, the
+  exception interrupts `threadDelay`, which is interruptible even when the
+  thread is masked.  Before, the thread was woken up when the time advanced,
+  before any thread ran.  This explores more schedules, e.g. when a `timeout`
+  fires as its action's `threadDelay` ends.  Under `ControlDefault`, wake-up
+  threads run before application threads at that deadline.  The threads which
+  wake up the thread with id `is` all have id `TimerThreadId is 0`
+  (`RacyTimerThreadId is 0` when racy), and each one runs one step, numbered
+  by the step of `is` which called `threadDelay`.  Traces show them as
+  `Timer [is]#0` (`Timer {is}#0`), with label "thread delay timer".
 
 ## 1.11.0.0
 

@@ -460,6 +460,12 @@ schedule !thread@Thread{
                                                                      , nextTmid = succ nextTmid }
       return (SimTrace time tid tlbl (EventThreadDelay nextTmid expiry) trace)
 
+    -- only the threads which `IOSimPOR` runs to fire `threadDelay` timers use
+    -- it
+    WakeUpFromDelay {} ->
+      error ("schedule: WakeUpFromDelay: " ++ ppIOSimThreadId tid
+             ++ " does not fire a threadDelay timer")
+
     -- we treat negative timers as cancelled ones; for the record we put
     -- `EventTimerCreated` and `EventTimerCancelled` in the trace; This differs
     -- from `GHC.Event` behaviour.
