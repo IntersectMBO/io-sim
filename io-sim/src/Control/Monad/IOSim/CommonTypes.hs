@@ -62,6 +62,9 @@ import Quiet
 --   `withAsyncLabelled` or similar, and `explorationRacyByLabel` callback match
 --   the thread label.
 --
+-- /IOSimPOR/ also runs a thread for each `registerDelay` or `newTimeout` timer
+-- which fires, see 'RacyTimerThreadId'.
+--
 data IOSimThreadId =
     -- | A racy thread (`IOSimPOR` only), shown in the trace with curly braces,
     -- e.g. `Thread {2,3}`.
@@ -69,6 +72,14 @@ data IOSimThreadId =
     -- | A non racy thread.  They have higher priority than racy threads in
     -- `IOSimPOR` scheduler.
   | ThreadId     [Int]
+    -- | A racy thread which fires a `registerDelay` or `newTimeout` timer
+    -- (`IOSimPOR` only).  @RacyTimerThreadId is n@ fires the @n@-th such timer
+    -- created by the thread with id @is@, which was racy then.  Shown in the
+    -- trace as e.g. `Timer {2,3}#1`.
+  | RacyTimerThreadId [Int] Int
+    -- | A non racy thread which fires a `registerDelay` or `newTimeout` timer,
+    -- shown in the trace as e.g. `Timer [2,3]#1`, see 'RacyTimerThreadId'.
+  | TimerThreadId     [Int] Int
   deriving stock    (Eq, Ord, Show, Generic)
   deriving anyclass NFData
   deriving anyclass NoThunks
@@ -78,6 +89,8 @@ instance Hashable IOSimThreadId
 ppIOSimThreadId :: IOSimThreadId -> String
 ppIOSimThreadId (RacyThreadId as) = "Thread {"++ intercalate "," (map show as) ++"}"
 ppIOSimThreadId     (ThreadId as) = "Thread " ++ show as
+ppIOSimThreadId (RacyTimerThreadId as n) = "Timer {"++ intercalate "," (map show as) ++"}#" ++ show n
+ppIOSimThreadId     (TimerThreadId as n) = "Timer " ++ show as ++ "#" ++ show n
 
 childThreadId :: Bool
               -- ^ 'threadRacy' flag for 'IOSimPOR'
@@ -88,6 +101,11 @@ childThreadId :: Bool
 childThreadId _     (RacyThreadId is) i = RacyThreadId (is ++ [i])
 childThreadId False (ThreadId     is) i = ThreadId     (is ++ [i])
 childThreadId True  (ThreadId     is) i = RacyThreadId (is ++ [i])
+-- a thread which fires a timer only writes the timer's `TVar`
+childThreadId _     tid@RacyTimerThreadId {} _ =
+    error ("childThreadId: " ++ ppIOSimThreadId tid ++ " fires a timer, it does not fork")
+childThreadId _     tid@TimerThreadId {}     _ =
+    error ("childThreadId: " ++ ppIOSimThreadId tid ++ " fires a timer, it does not fork")
 
 -- | Execution step in `IOSimPOR` is identified by the thread id and
 -- a monotonically increasing number (thread specific).

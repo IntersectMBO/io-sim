@@ -139,6 +139,22 @@ tests =
                                               (unit_timeout_tie False)
       , testProperty "a response arrives when the timeout fires"
                                               (unit_timeout_tie True)
+      , testProperty "registerDelay fires when a forked thread reads it"
+                                              (unit_registerDelay_tie False)
+      , testProperty "registerDelay fires when the main thread reads it"
+                                              (unit_registerDelay_tie True)
+      , testProperty "newTimeout fires when a forked thread reads it"
+                                              (unit_newTimeout_tie False)
+      , testProperty "newTimeout fires when the main thread reads it"
+                                              (unit_newTimeout_tie True)
+      , testProperty "newTimeout fires when it is cancelled"
+                                              unit_cancelTimeout_tie
+      , testProperty "newTimeout fires only if it was not cancelled"
+                                              unit_newTimeout_fired_event
+      , testProperty "timers fire first in the default schedule"
+                                              unit_timers_fire_first
+      , testProperty "timer thread ids do not depend on the schedule"
+                                              unit_timer_thread_ids
       , testProperty "{register,thread}Delay" unit_registerDelay_threadDelay
         -- When unmasked, the exception of the assassin is raised as soon as
         -- it is thrown, so the paths these tests are for are never reached.
@@ -1786,6 +1802,177 @@ unit_timeout_tie response =
         else
           async (timeout 1 (threadDelay 1)) >>= wait
 
+-- | A `registerDelay` timer fires when a thread, whose `threadDelay` ends at
+-- the same time, reads its `TVar`: the thread can see it fired or not.
+-- IOSimPOR must explore both, also when the main thread reads it: its steps
+-- never start a race, but the step which fires the timer does.
+--
+unit_registerDelay_tie :: Bool -- ^ whether the main thread reads the `TVar`
+                       -> Property
+unit_registerDelay_tie inMain =
+    once $ exploreSimResults experiment $ \results ->
+      counterexample ("explored results: " ++ show (Set.toList results)) $
+      results === Set.fromList [False, True]
+  where
+    experiment :: IOSim s Bool
+    experiment = do
+      exploreRaces
+      v <- registerDelay 1
+      let reader = threadDelay 1 >> readTVarIO v
+      if inMain then reader else async reader >>= wait
+
+-- | Like `unit_registerDelay_tie`, but for a `newTimeout` timer.
+--
+unit_newTimeout_tie :: Bool -- ^ whether the main thread reads the timeout
+                    -> Property
+unit_newTimeout_tie inMain =
+    once $ exploreSimResults experiment $ \results ->
+      counterexample ("explored results: " ++ show (Set.toList results)) $
+      results === Set.fromList [TimeoutPending, TimeoutFired]
+  where
+    experiment :: IOSim s TimeoutState
+    experiment = do
+      exploreRaces
+      t <- newTimeout 1
+      let reader = threadDelay 1 >> atomically (readTimeout t)
+      if inMain then reader else async reader >>= wait
+
+-- | A `newTimeout` timer is cancelled when it fires: `awaitTimeout` can
+-- return either result.
+--
+unit_cancelTimeout_tie :: Property
+unit_cancelTimeout_tie =
+    once $ exploreSimResults experiment $ \results ->
+      counterexample ("explored results: " ++ show (Set.toList results)) $
+      results === Set.fromList [False, True]
+  where
+    -- returns whether the timeout fired
+    experiment :: IOSim s Bool
+    experiment = do
+      exploreRaces
+      t <- newTimeout 1
+      c <- async $ threadDelay 1 >> cancelTimeout t
+      fired <- atomically (awaitTimeout t)
+      -- the canceller runs after the main thread is woken up, in the default
+      -- schedule: if the main thread returned, the simulation would end
+      -- before the canceller ran, and its race would not be explored
+      wait c
+      return fired
+
+-- | A `newTimeout` timer is cancelled when it expires.  The trace reports that
+-- the timer fired only in the schedules in which the thread which fires it
+-- writes its `TVar`, not when it was cancelled first.
+--
+unit_newTimeout_fired_event :: Property
+unit_newTimeout_fired_event =
+    once $ exploreSimOutcomes experiment outcome $ \results ->
+      counterexample ("explored results: " ++ show (Set.toList results)) $
+      results === Set.fromList [(True, True), (False, False)]
+  where
+    experiment :: IOSim s ()
+    experiment = do
+      exploreRaces
+      t <- newTimeout 1
+      _ <- forkIO $ threadDelay 1 >> cancelTimeout t
+      threadDelay 2
+
+    -- whether the thread which fires the timer wrote its `TVar`, and whether
+    -- the trace reports that the timer fired
+    outcome :: () -> SimTrace () -> (Bool, Bool)
+    outcome _ trace =
+      ( not $ null [ () | (_, _, Just "timer", EventTxCommitted (_ : _) _ _) <- events ]
+      , not $ null [ () | (_, _, _, EventTimerFired _) <- events ]
+      )
+      where
+        events = traceEvents trace
+
+-- | In the default schedule, `registerDelay` and `newTimeout` timers fire
+-- before the other threads run at that time, as in `IOSim`, even before the
+-- main thread, whose thread id is not racy, while the threads which fire the
+-- timers are racy.
+--
+unit_timers_fire_first :: Property
+unit_timers_fire_first =
+    once $
+    case traceResult False (controlSimTrace Nothing ControlDefault (const False) experiment) of
+      Right result -> result === (True, TimeoutFired)
+      Left e       -> counterexample (show e) False
+  where
+    experiment :: IOSim s (Bool, TimeoutState)
+    experiment = do
+      exploreRaces
+      v <- registerDelay 1
+      t <- newTimeout 1
+      threadDelay 1
+      (,) <$> readTVarIO v <*> atomically (readTimeout t)
+
+-- | The thread which fires a `registerDelay` timer has the same id in every
+-- schedule: it is made of the id of the thread which created the timer, and of
+-- the number of the timer among the ones which that thread created.  So it
+-- does not depend on the order in which threads create timers, and it does not
+-- change the ids of the threads which the creator forks later.
+--
+-- Two threads create a timer each, in a step which writes the same `TVar`, so
+-- both orders are explored.
+--
+unit_timer_thread_ids :: Property
+unit_timer_thread_ids =
+    once $ exploreSimOutcomes experiment outcome $ \outcomes ->
+      counterexample ("explored outcomes: " ++ show (Set.toList outcomes)) $
+           -- the two threads created their timers in either order
+           Set.map (\(_, order, _) -> order) outcomes
+             === Set.fromList [[a, b], [b, a]]
+      .&&. -- in every schedule, the same threads fired them, and the timer of
+           -- the main thread did not change the ids of the threads it forked
+           Set.map (\(ids, _, firedBy) -> (ids, firedBy)) outcomes
+             === Set.singleton ( (a, b)
+                               , Map.fromList [ (a, RacyTimerThreadId [1] 1)
+                                              , (b, RacyTimerThreadId [2] 1)
+                                              ]
+                               )
+  where
+    a, b :: IOSimThreadId
+    a = RacyThreadId [1]
+    b = RacyThreadId [2]
+
+    experiment :: IOSim s (IOSimThreadId, IOSimThreadId)
+    experiment = do
+      exploreRaces
+      v <- newTVarIO (0 :: Int)
+      _ <- registerDelay 1
+      let creator = registerDelay 1 >> atomically (modifyTVar' v succ)
+      ta <- forkIO creator
+      tb <- forkIO creator
+      -- the timers fire at time 1
+      threadDelay 2
+      return (ta, tb)
+
+    -- the ids of the two threads, the order in which they created their
+    -- timers, and the thread which fired the timer of each
+    outcome :: (IOSimThreadId, IOSimThreadId)
+            -> SimTrace (IOSimThreadId, IOSimThreadId)
+            -> ( (IOSimThreadId, IOSimThreadId)
+               , [IOSimThreadId]
+               , Map IOSimThreadId IOSimThreadId
+               )
+    outcome ids@(ta, tb) trace =
+        ( ids
+        , map snd created
+        , Map.fromList [ (tid, firer)
+                       | (tmid, tid) <- created
+                       , Just firer <- [lookup tmid fired]
+                       ]
+        )
+      where
+        events = traceEvents trace
+        created = [ (tmid, tid)
+                  | (_, tid, _, EventRegisterDelayCreated tmid _ _) <- events
+                  , tid `elem` [ta, tb]
+                  ]
+        -- the thread which fires a timer reports it
+        fired = [ (tmid, tid)
+                | (_, tid, _, EventRegisterDelayFired tmid) <- events ]
+
 unit_registerDelay_threadDelay :: Property
 unit_registerDelay_threadDelay =
     exploreSimTrace id experiment $ \_ trace ->
@@ -2126,8 +2313,10 @@ prop_racyByLabel racyByLabel expected sim =
                    $ isRacyThreadId tid === expected
         Left e    -> counterexample (show e) False
   where
-    isRacyThreadId RacyThreadId{} = True
-    isRacyThreadId ThreadId{}     = False
+    isRacyThreadId RacyThreadId{}      = True
+    isRacyThreadId ThreadId{}          = False
+    isRacyThreadId RacyTimerThreadId{} = True
+    isRacyThreadId TimerThreadId{}     = False
 
 
 unit_racyByLabel_1

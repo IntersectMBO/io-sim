@@ -175,6 +175,10 @@ data SimA s a where
   UnregisterTimeout :: TimeoutId -> SimA s a -> SimA s a
   RegisterDelay     :: DiffTime -> (TVar s Bool -> SimA s b) -> SimA s b
   ThreadDelay       :: DiffTime -> SimA s b -> SimA s b
+  -- | Put the given event into the trace, as an event of the thread which runs
+  -- it: used by the threads which `IOSimPOR` runs to fire timers, to report
+  -- what they did.
+  EmitEvent         :: SimEventType -> SimA s b -> SimA s b
 
   NewTimeout    :: DiffTime -> (Timeout s -> SimA s b) -> SimA s b
   CancelTimeout :: Timeout s -> SimA s b -> SimA s b

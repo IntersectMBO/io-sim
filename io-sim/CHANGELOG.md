@@ -8,6 +8,9 @@
   a `timeout` action finishes after the timeout fired (#269).  Replaying
   a `ScheduleControl` recorded with an earlier version might fail with
   "Thread step out of sync", or might not reproduce the same schedule.
+* `IOSimThreadId` has two new constructors, `TimerThreadId` and
+  `RacyTimerThreadId`: the ids of the threads which `IOSimPOR` runs to fire
+  `registerDelay` and `newTimeout` timers.
 
 ### Non-breaking changes
 
@@ -75,6 +78,19 @@
   `throwTo` ran first and the step raised the exception, only unwinding to
   a handler.  In particular, when the action of a `timeout`
   finished when the timeout fired, only the timeout was explored.
+* `IOSimPOR`: a `registerDelay` or `newTimeout` timer writes its `TVar` in
+  a thread of its own, which is racy if the thread which created the timer
+  is.  So IOSimPOR explores both orders of the timer firing and, for
+  example, a thread reading the `TVar` when its own `threadDelay` ends at
+  the same time.  Previously, all timer writes at a deadline were visible
+  before any `traceTVarIO` callback ran.  Under `ControlDefault`, timer
+  workers run before application threads waking at the same deadline.  Each
+  timer now commits separately, so callbacks can run in a different order
+  and observe another timer's `TVar` before it is updated.  The thread which
+  fires the `n`-th such timer created by the thread with id `is` has id
+  `TimerThreadId is n` (`RacyTimerThreadId is n` when racy), the same in
+  every schedule.  Traces show it as `Timer [is]#n` (`Timer {is}#n`), with
+  label "timer" or "register delay timer".
 
 ## 1.11.0.0
 

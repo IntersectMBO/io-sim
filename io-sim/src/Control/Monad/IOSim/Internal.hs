@@ -358,6 +358,11 @@ schedule !thread@Thread{
       trace <- schedule thread' simstate
       return (SimTrace time tid tlbl (EventLog x) trace)
 
+    EmitEvent ev k -> do
+      let thread' = thread { threadControl = ThreadControl k ctl }
+      trace <- schedule thread' simstate
+      return (SimTrace time tid tlbl ev trace)
+
     LiftST st k -> do
       x <- strictToLazyST st
       let thread' = thread { threadControl = ThreadControl (k x) ctl }
