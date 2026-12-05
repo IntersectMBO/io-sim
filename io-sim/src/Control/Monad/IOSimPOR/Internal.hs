@@ -2436,7 +2436,7 @@ racingSteps s s' =
      -- steps which belong to the same thread cannot race
   && stepThreadId s /= stepThreadId s'
      -- if s wakes up s' then s and s' cannot race
-  && stepThreadId s' `notElem` effectWakeup (stepEffect s)
+  && stepThreadId s' `Set.notMember` effectWakeup (stepEffect s)
      -- s effects races with s' effects or either one throws to the other
   && (  stepEffect s `racingEffects` stepEffect s'
      || throwsTo s s'
@@ -2579,7 +2579,7 @@ updateRaces thread@Thread { threadId = tid }
                 -- `newStep` did not happen after `step`
                 | otherwise     = newStep : stepInfoNonDep in
 
-          if tid `notElem` concurrent
+          if tid `Set.notMember` concurrent
             then let
                   in stepInfo { stepInfoConcurrent = lessConcurrent
                               , stepInfoNonDep     = stepInfoNonDep'
