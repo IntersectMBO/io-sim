@@ -290,12 +290,17 @@ data TVarId =
   deriving (Eq, Ord, Show)
 newtype TimeoutId   = TimeoutId Int   deriving (Eq, Ord, Enum, Show)
 newtype ClockId     = ClockId   [Int] deriving (Eq, Ord, Show)
-newtype VectorClock = VectorClock { getVectorClock :: Map IOSimThreadId Int }
+-- | A vector clock of the race window (`vClockEpoch`) in which it was last
+-- updated.  Races never span a time advance, so a clock of an earlier window
+-- tells nothing about the steps of the current one: joining it with a clock of
+-- the current window drops it.
+data VectorClock = VectorClock { vClockEpoch    :: !Int,
+                                 getVectorClock :: !(Map IOSimThreadId Int) }
   deriving Generic
   deriving Show via Quiet VectorClock
 
 ppVectorClock :: VectorClock -> String
-ppVectorClock (VectorClock m) = "VectorClock " ++ "[" ++ concat (intersperse ", " (ppStepId <$> Map.toList m)) ++ "]"
+ppVectorClock (VectorClock _ m) = "VectorClock " ++ "[" ++ concat (intersperse ", " (ppStepId <$> Map.toList m)) ++ "]"
 
 unTimeoutId :: TimeoutId -> Int
 unTimeoutId (TimeoutId a) = a

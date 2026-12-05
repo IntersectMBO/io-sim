@@ -111,6 +111,11 @@
   (`RacyTimerThreadId is 0` when racy), and each one runs one step, numbered
   by the step of `is` which called `threadDelay`.  Traces show them as
   `Timer [is]#0` (`Timer {is}#0`), with label "thread delay timer".
+* `IOSimPOR`: vector clocks only record the steps since the last time
+  advance, which is as far as races go.  Before, every thread which ever ran
+  stayed in the clocks, so exploring a program which fires many timeouts
+  slowed down quadratically: each fired `timeout` forks a thread to throw its
+  exception.  The trace shows the shorter clocks.
 
 ## 1.11.0.0
 

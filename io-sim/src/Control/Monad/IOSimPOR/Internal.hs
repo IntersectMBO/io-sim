@@ -139,14 +139,46 @@ isNotRacyThreadId :: IOSimThreadId -> Bool
 isNotRacyThreadId = not . isRacyThreadId
 
 bottomVClock :: VectorClock
-bottomVClock = VectorClock Map.empty
+bottomVClock = VectorClock 0 Map.empty
 
 insertVClock :: IOSimThreadId -> Int -> VectorClock -> VectorClock
-insertVClock tid !step (VectorClock m) = VectorClock (Map.insert tid step m)
+insertVClock tid !step (VectorClock e m) = VectorClock e (Map.insert tid step m)
 
+-- | A clock of an earlier window is dropped.
 leastUpperBoundVClock :: VectorClock -> VectorClock -> VectorClock
-leastUpperBoundVClock (VectorClock m) (VectorClock m') =
-    VectorClock (Map.unionWith max m m')
+leastUpperBoundVClock a@(VectorClock e m) b@(VectorClock e' m') =
+    case compare e e' of
+      LT -> b
+      GT -> a
+      EQ -> VectorClock e (Map.unionWith max m m')
+
+-- | Move the clock of a thread which `reschedule` picks to run to the current
+-- window, with the thread's own entry for its step.  A clock of an earlier
+-- window keeps only that entry.
+--
+-- The own entry has to be put back even if the clock is of the current
+-- window: another thread can join its clock into the clock of this thread
+-- before it runs (e.g. when it wakes it up), which drops a clock of an earlier
+-- window together with the thread's own entry.
+--
+-- Every clock which a step of the current window writes is joined with the
+-- running thread's clock, so it is of the current window too.
+--
+-- A thread which goes on running without `reschedule` keeps the own entry
+-- `stepThread` gives it, and the window cannot change meanwhile.
+refreshVClock :: Int -> Thread s a -> Thread s a
+refreshVClock epoch thread@Thread { threadId     = tid,
+                                    threadStep   = step,
+                                    threadVClock = vClock } =
+    -- `threadVClock` is lazy field, so the refresh is lazy; this is important,
+    -- since otherwise we would build the clock of every thread even when races
+    -- are not explored.
+    thread { threadVClock = refresh vClock }
+  where
+    refresh :: VectorClock -> VectorClock
+    refresh (VectorClock e m)
+      | e < epoch = VectorClock epoch (Map.singleton tid step)
+      | otherwise = VectorClock e     (Map.insert tid step m)
 
 -- hbfVClock :: VectorClock -> VectorClock -> Bool
 -- hbfVClock (VectorClock m) (VectorClock m') = Map.isSubmapOfBy (<=) m m'
@@ -262,6 +294,9 @@ data SimState s a = SimState {
        -- | previous steps (which we may race with).
        -- Note this is *lazy*, so that we don't compute races we will not reverse.
        races            :: Races,
+       -- | the race window: bumped whenever `races` is reset, see
+       -- `VectorClock`.
+       clockEpoch       :: !Int,
        -- | control the schedule followed, and initial value
        control          :: !ScheduleControl,
        control0         :: !ScheduleControl,
@@ -284,6 +319,7 @@ initialState =
       nextTmid = TimeoutId 0,
       nextUniq = MkUnique 0,
       races    = noRaces,
+      clockEpoch = 0,
       control  = ControlDefault,
       control0 = ControlDefault,
       perStepTimeLimit = Nothing,
@@ -1387,7 +1423,7 @@ reschedule simstate@SimState { threads, control = control@(ControlFollow ((tid,_
 
 reschedule simstate@SimState { runqueue, threads,
                                control = control@(ControlFollow ((tid,tstep):_) _),
-                               curTime = time } =
+                               curTime = time, clockEpoch } =
     fmap (SimPORTrace time tid tstep Nothing (EventReschedule control)) $
     invariant Nothing simstate $
     let thread = threads Map.! tid in
@@ -1400,17 +1436,18 @@ reschedule simstate@SimState { runqueue, threads,
            ++ "  actual step: "++show (threadStep thread)++"\n"
            ++ "Thread:\n" ++ show thread ++ "\n"
     else
-    let !simstate' = simstate { runqueue = PSQ.delete (Down tid) runqueue
+    let !thread'   = refreshVClock clockEpoch thread
+        !simstate' = simstate { runqueue = PSQ.delete (Down tid) runqueue
                               , threads  = Map.delete tid threads }
-    in schedule thread simstate'
+    in schedule thread' simstate'
 
 -- When there is no current running thread but the runqueue is non-empty then
 -- schedule the next one to run.
-reschedule simstate@SimState{ runqueue, threads }
+reschedule simstate@SimState{ runqueue, threads, clockEpoch }
     | Just (Down !tid, _, _, runqueue') <- PSQ.minView runqueue =
     invariant Nothing simstate $
 
-    let !thread    = threads Map.! tid
+    let !thread    = refreshVClock clockEpoch (threads Map.! tid)
         !simstate' = simstate { runqueue = runqueue'
                               , threads  = Map.delete tid threads }
     in schedule thread simstate'
@@ -1439,7 +1476,8 @@ reschedule simstate@SimState{ threads, timers, curTime = time, races } =
         -- all open races will be completed and reported at this time
         !simstate'' <- forkTimerThreads (zip tmids fired)
                    =<< forkTimeoutInterruptThreads timeoutExpired
-                                                   simstate { races = noRaces }
+                                                   simstate { races = noRaces
+                                                            , clockEpoch = succ (clockEpoch simstate) }
         !trace <- reschedule simstate'' { curTime = time'
                                         , timers  = timers' }
         let traceEntries =

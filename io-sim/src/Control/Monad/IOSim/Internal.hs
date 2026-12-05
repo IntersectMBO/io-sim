@@ -1433,7 +1433,7 @@ execNewTVar !tvarId !mbLabel x = do
     !tvarCurrent <- newSTRef x
     !tvarUndo    <- newSTRef $! []
     !tvarBlocked <- newSTRef ([], Set.empty)
-    !tvarVClock  <- newSTRef $! VectorClock Map.empty
+    !tvarVClock  <- newSTRef $! VectorClock 0 Map.empty
     !tvarTrace   <- newSTRef $! Nothing
     return TVar {tvarId, tvarLabel, tvarCurrent, tvarUndo, tvarBlocked,
                  tvarVClock, tvarTrace}
