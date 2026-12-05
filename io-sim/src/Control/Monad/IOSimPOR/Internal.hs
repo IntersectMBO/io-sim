@@ -2463,7 +2463,7 @@ racingSteps s s' =
         -- simulation.  Recording changes of the masking state and of the
         -- handlers, termination and output as effects would avoid some of the
         -- reversals which do not.
-        throwsTo s1 s2 = stepThreadId s2 `elem` effectThrows (stepEffect s1)
+        throwsTo s1 s2 = stepThreadId s2 `Set.member` effectThrows (stepEffect s1)
 
         -- s cancels a pending async exception of the thread of s', which
         -- checks its pending async exceptions in s': if s' runs first, the

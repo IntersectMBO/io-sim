@@ -42,7 +42,7 @@ data Effect = Effect {
     effectReads          :: !(Set (Labelled TVarId)),
     effectWrites         :: !(Set (Labelled TVarId)),
     effectForks          :: !(Set IOSimThreadId),
-    effectThrows         :: ![IOSimThreadId],
+    effectThrows         :: !(Set IOSimThreadId),
     effectWakeup         :: !(Set IOSimThreadId),
     -- | Threads whose pending async exceptions changed, because a thread
     -- blocked in `throwTo` to them was interrupted, which cancelled its
@@ -65,7 +65,7 @@ ppEffect Effect { effectReads, effectWrites, effectForks, effectThrows, effectWa
            [ "reads = "  ++ ppList (ppLabelled show) (Set.toList effectReads)  | not (null effectReads)  ]
         ++ [ "writes = " ++ ppList (ppLabelled show) (Set.toList effectWrites) | not (null effectWrites) ]
         ++ [ "forks = "  ++ ppList ppIOSimThreadId (Set.toList effectForks)    | not (null effectForks)  ]
-        ++ [ "throws = " ++ ppList ppIOSimThreadId             effectThrows    | not (null effectThrows) ]
+        ++ [ "throws = " ++ ppList ppIOSimThreadId (Set.toList effectThrows)   | not (null effectThrows) ]
         ++ [ "wakeup = " ++ ppList ppIOSimThreadId (Set.toList effectWakeup)   | not (null effectWakeup) ]
         ++ [ "cancels pending = " ++ ppList ppIOSimThreadId (Set.toList effectCancelsPending)
            | not (null effectCancelsPending) ]
@@ -76,10 +76,10 @@ ppEffect Effect { effectReads, effectWrites, effectForks, effectThrows, effectWa
 
 instance Semigroup Effect where
   Effect r w s ts wu cp chp <> Effect r' w' s' ts' wu' cp' chp' =
-    Effect (r <> r') (w <> w') (s <> s') (ts ++ ts') (wu <> wu') (cp <> cp') (chp <> chp')
+    Effect (r <> r') (w <> w') (s <> s') (ts <> ts') (wu <> wu') (cp <> cp') (chp <> chp')
 
 instance Monoid Effect where
-  mempty = Effect Set.empty Set.empty Set.empty [] Set.empty Set.empty Set.empty
+  mempty = Effect Set.empty Set.empty Set.empty Set.empty Set.empty Set.empty Set.empty
 
 --
 -- Effect smart constructors
@@ -95,7 +95,7 @@ forkEffect :: IOSimThreadId -> Effect
 forkEffect tid = mempty{effectForks = Set.singleton tid}
 
 throwToEffect :: IOSimThreadId -> Effect
-throwToEffect tid = mempty{ effectThrows = [tid] }
+throwToEffect tid = mempty{ effectThrows = Set.singleton tid }
 
 wakeupEffects :: [IOSimThreadId] -> Effect
 wakeupEffects tids = mempty{effectWakeup = Set.fromList tids}
@@ -129,7 +129,7 @@ racingEffects :: Effect -> Effect -> Bool
 racingEffects e e' =
 
        -- both effects throw to the same threads
-       effectThrows e `intersectsL` effectThrows e'
+       effectThrows e `intersects` effectThrows e'
 
        -- concurrent reads & writes of the same TVars
     || effectReads  e `intersects`  effectWrites e'
@@ -141,19 +141,12 @@ racingEffects e e' =
        -- one effect wakes up a thread which the other one throws to: the
        -- order decides if the exception finds the thread blocked, hence
        -- interruptible even if it is masked
-    || effectWakeup e  `intersectsSL` effectThrows e'
-    || effectWakeup e' `intersectsSL` effectThrows e
+    || effectWakeup e  `intersects` effectThrows e'
+    || effectWakeup e' `intersects` effectThrows e
 
   where
     intersects :: Ord a => Set a -> Set a -> Bool
     intersects a b = not $ a `Set.disjoint` b
-
-    intersectsL :: Eq a => [a] -> [a] -> Bool
-    intersectsL a b = not $ null $ a `List.intersect` b
-
-    intersectsSL :: Ord a => Set a -> [a] -> Bool
-    intersectsSL a b = any (`Set.member` a) b
-
 
 ---
 --- Schedules
