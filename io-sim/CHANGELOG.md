@@ -116,6 +116,11 @@
   stayed in the clocks, so exploring a program which fires many timeouts
   slowed down quadratically: each fired `timeout` forks a thread to throw its
   exception.  The trace shows the shorter clocks.
+* `IOSimPOR` drops finished threads when the time advances.  Before, it kept
+  them all, and every step went through them, so a program which forks many
+  threads, e.g. one which fires many timeouts, slowed down quadratically.
+  `TraceDeadlock` and `TraceMainException` no longer list finished threads,
+  as in `IOSim`.
 
 ## 1.11.0.0
 

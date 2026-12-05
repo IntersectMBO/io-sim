@@ -295,8 +295,18 @@ data SimState s a = SimState {
        -- Note this is *lazy*, so that we don't compute races we will not reverse.
        races            :: Races,
        -- | the race window: bumped whenever `races` is reset, see
-       -- `VectorClock`.
+       -- `VectorClock` and `startRaceWindow`.
        clockEpoch       :: !Int,
+       -- | The vector clocks of the threads which finished before the current
+       -- window, which are no longer in `threads`, as `throwTo`s to them in
+       -- the current window left them.  A `throwTo` to a finished thread
+       -- joins its clock, as to any other thread, so a later `throwTo` to it
+       -- happens after the earlier one.
+       finishedVClocks  :: !(Map IOSimThreadId VectorClock),
+       -- | The threads which finished in the current window: they are still
+       -- in `threads`, for their vector clocks, until `startRaceWindow` drops
+       -- them.  Kept so that it need not scan all of `threads`.
+       finishedThreads  :: ![IOSimThreadId],
        -- | control the schedule followed, and initial value
        control          :: !ScheduleControl,
        control0         :: !ScheduleControl,
@@ -320,6 +330,8 @@ initialState =
       nextUniq = MkUnique 0,
       races    = noRaces,
       clockEpoch = 0,
+      finishedVClocks = Map.empty,
+      finishedThreads = [],
       control  = ControlDefault,
       control0 = ControlDefault,
       perStepTimeLimit = Nothing,
@@ -342,8 +354,10 @@ invariant = \thread simstate ->
       . assert (not (Down (threadId running) `PSQ.member` runqueue))
       . assert (threadClockId running `Map.member` clocks)
 
-    simstateInvariants simstate@SimState{runqueue,threads,clocks} =
+    simstateInvariants simstate@SimState{runqueue,threads,clocks,finishedThreads} =
         assert (PSQ.fold' (\(Down tid) _ _ a -> tid `Map.member` threads && a) True runqueue)
+      . assert (Map.keysSet (Map.filter isThreadDone threads)
+                == Set.fromList finishedThreads)
       . assert (and [ (isThreadBlocked t || isThreadDone t) == not (Down (threadId t) `PSQ.member` runqueue)
                     | t <- Map.elems threads ])
       . assert (and [ threadClockId t `Map.member` clocks
@@ -427,6 +441,7 @@ scheduleAction
            timers,
            clocks,
            nextVid, nextTmid, nextUniq,
+           finishedVClocks,
            curTime  = time,
            control,
            perStepTimeLimit,
@@ -623,7 +638,11 @@ scheduleAction
                     traceFinalRacesFound simstate { threads = Map.insert tid thread' threads,
                                                     races   = races' } $
                     TraceMainException time (Labelled tid tlbl) e
-                                       (labelledThreads (programThreads threads)))
+                                       ( labelledThreads
+                                       . Map.filter (not . isThreadDone)
+                                       . programThreads
+                                       $ threads
+                                       ))
 
           | otherwise -> do
             -- An unhandled exception in any other thread terminates the thread.
@@ -1005,10 +1024,14 @@ scheduleAction
                                 }
             (vClockTgt,
              wakeUpEffect,
-             willBlock) = (threadVClock t,
-                           if isThreadBlocked t then wakeupEffects [tid'] else mempty,
-                           not (threadInterruptible t || isThreadDone t))
-              where Just t = Map.lookup tid' threads
+             willBlock) = case Map.lookup tid' threads of
+              Just t  -> (threadVClock t,
+                          if isThreadBlocked t then wakeupEffects [tid'] else mempty,
+                          not (threadInterruptible t || isThreadDone t))
+              -- the target finished before the current window
+              Nothing -> (Map.findWithDefault bottomVClock tid' finishedVClocks,
+                          mempty,
+                          False)
 
             -- If the exception interrupts a blocked transaction, this step
             -- races with writes to the `TVar`s the transaction waits on: if
@@ -1141,7 +1164,15 @@ scheduleAction
                 simstate'@SimState { threads = threads' }
                            = snd (unblockThreads False vClock [tid'] simstate0)
                 threads''  = Map.adjust adjustTarget tid' threads'
-                simstate'' = simstate' { threads = threads'' }
+                -- if the target finished before the current window, record
+                -- the clock `adjustTarget` would give it
+                finishedVClocks'
+                  | tid' `Map.member` threads'
+                  = finishedVClocks
+                  | otherwise
+                  = Map.insertWith leastUpperBoundVClock tid' vClock finishedVClocks
+                simstate'' = simstate' { threads         = threads''
+                                       , finishedVClocks = finishedVClocks' }
 
             -- We yield at this point because the target thread may be higher
             -- priority, so this should be a step for race detection.
@@ -1283,7 +1314,8 @@ deschedule (Blocked blockedReason) thread@Thread{ threadId      = tid,
                           control = advanceControl (threadStepId thread1) control }
 
 deschedule Terminated thread0@Thread { threadId = tid, threadStep = tstep, threadLabel = tlbl }
-                               simstate@SimState{ curTime = time, control } = do
+                               simstate@SimState{ curTime = time, control,
+                                                  finishedThreads } = do
     -- This thread is done. If there are other threads blocked in a
     -- ThrowTo targeted at this thread then we can wake them up now: the thread
     -- checked its pending async exceptions.
@@ -1297,17 +1329,20 @@ deschedule Terminated thread0@Thread { threadId = tid, threadStep = tstep, threa
         effect'        = effect <> wakeupEffects unblocked
         (thread', eff) = stepThread $ thread { threadStatus = ThreadDone,
                                                threadEffect = effect' }
-        -- We must keep terminated threads in the state to preserve their
-        -- vector clocks, which matters when other threads throwTo them.  But
-        -- no thread can throw to a thread which fires a timer, as its thread
-        -- id is not exposed (see `forkTimerThreads`), and keeping them would
-        -- make every simulation step slower as more timers fire.
-        threads' | isTimerThreadId tid = threads
-                 | otherwise           = Map.insert tid thread' threads
+        -- We keep terminated threads until the race window ends, to preserve
+        -- their vector clocks, which matters when other threads throwTo them
+        -- (see `finishedVClocks` and `startRaceWindow`).  But no thread can
+        -- throw to a thread which fires a timer, as its thread id is not
+        -- exposed (see `forkTimerThreads`).
+        (threads', finishedThreads')
+          | isTimerThreadId tid = (threads, finishedThreads)
+          | otherwise           = ( Map.insert tid thread' threads
+                                  , tid : finishedThreads )
         races'         = threadTerminatesRaces tid $ updateRaces thread { threadEffect = effect' } simstate
-    !trace <- reschedule simstate' { races   = races',
-                                     control = advanceControl (threadStepId thread) control,
-                                     threads = threads' }
+    !trace <- reschedule simstate' { races           = races',
+                                     control         = advanceControl (threadStepId thread) control,
+                                     threads         = threads',
+                                     finishedThreads = finishedThreads' }
     return $ traceMany
                -- TODO: step
                [ (time, tid', (-1), tlbl', EventThrowToWakeup)
@@ -1409,6 +1444,30 @@ checkPendingThrowTo t@Thread { threadId, threadVClock, threadPendingVClock, thre
       }
 
 
+-- | Start a new race window.  Races never span one: the races of the
+-- previous window must be reported before (see `traceFinalRacesFound`).
+--
+-- The vector clocks of the previous windows are stale (see `VectorClock`), and
+-- so are those of the finished threads, which are kept only for their clocks:
+-- they are dropped (see `finishedVClocks`).
+--
+-- TODO: Preserve access to a finished thread's label while its `ThreadId` is
+-- held, as GHC does.  Once a time advance prunes the thread, `threadLabel`
+-- returns `Nothing` and `labelThread` silently ignores updates.
+-- https://github.com/IntersectMBO/io-sim/issues/280
+--
+-- Every reset of `races` must go through this function.
+--
+startRaceWindow :: SimState s a -> SimState s a
+startRaceWindow simstate@SimState { threads, clockEpoch, finishedThreads } =
+    simstate { races           = noRaces
+             , clockEpoch      = succ clockEpoch
+             , threads         = List.foldl' (flip Map.delete) threads finishedThreads
+             , finishedVClocks = Map.empty
+             , finishedThreads = []
+             }
+
+
 -- Choose the next thread to run.
 reschedule :: SimState s a -> ST s (SimTrace a)
 
@@ -1464,7 +1523,11 @@ reschedule simstate@SimState{ threads, timers, curTime = time, races } =
     -- important to get all events that expire at this time
     case removeMinimums timers of
       Nothing -> return (traceFinalRacesFound simstate $
-                         TraceDeadlock time (labelledThreads (programThreads threads)))
+                         TraceDeadlock time ( labelledThreads
+                                            . Map.filter (not . isThreadDone)
+                                            . programThreads
+                                            $ threads
+                                            ))
 
       Just (tmids, time', fired, timers') -> assert (time' >= time) $ do
 
@@ -1476,8 +1539,7 @@ reschedule simstate@SimState{ threads, timers, curTime = time, races } =
         -- all open races will be completed and reported at this time
         !simstate'' <- forkTimerThreads (zip tmids fired)
                    =<< forkTimeoutInterruptThreads timeoutExpired
-                                                   simstate { races = noRaces
-                                                            , clockEpoch = succ (clockEpoch simstate) }
+                                                   (startRaceWindow simstate)
         !trace <- reschedule simstate'' { curTime = time'
                                         , timers  = timers' }
         let traceEntries =
