@@ -112,6 +112,7 @@ import Control.Monad.ST.Lazy
 import Control.Monad.Class.MonadThrow as MonadThrow
 
 import Control.Monad.IOSim.Internal (runSimTraceST)
+import Control.Monad.IOSim.TraceEnd (traceEnd)
 import Control.Monad.IOSim.Types
 import Control.Monad.IOSimPOR.Internal qualified as IOSimPOR (controlSimTraceST)
 import Control.Monad.IOSimPOR.QuickCheckUtils
@@ -424,35 +425,33 @@ traceResult :: Bool
             -> SimTrace a
             -- ^ simulation trace
             -> Either Failure a
-traceResult strict = unsafePerformIO . eval
+traceResult strict trace = unsafePerformIO $ do
+    -- NOTE: It's fine to let asynchronous exceptions pass through. The only
+    -- way simulation could raise them is by using `throw` in pure code, while
+    -- `throwIO` in the simulation will be captured as `FailureException`.  So
+    -- we can safely assume asynchronous exceptions are coming from the
+    -- environment running the simulation, e.g. `QuickCheck`, as in the case
+    -- of `within` or `discardAfter` operators.
+    r <- tryJust (\e -> case fromException @SomeAsyncException e of
+                          Just _  -> Nothing
+                          Nothing -> Just e)
+                 (evaluate (result (traceEnd trace)))
+    case r of
+      Left e         -> return (Left (FailureEvaluation e))
+      Right (Just x) -> return x
+      Right Nothing  -> error "Impossible: traceResult TraceLoop{}"
   where
-    eval :: SimTrace a -> IO (Either Failure a)
-    eval a = do
-      -- NOTE: It's fine to let asynchronous exceptions pass through. The only
-      -- way simulation could raise them is by using `throw` in pure code, while
-      -- `throwIO` in the simulation will be captured as `FailureException`.  So
-      -- we can safely assume asynchronous exceptions are coming from the
-      -- environment running the simulation, e.g. `QuickCheck`, as in the case
-      -- of `within` or `discardAfter` operators.
-      r <- tryJust (\e -> case fromException @SomeAsyncException e of
-                            Just _  -> Nothing
-                            Nothing -> Just e)
-                   (evaluate a)
-      case r of
-        Left e  -> return (Left (FailureEvaluation e))
-        Right _ -> go a
-
-    go :: SimTrace a -> IO (Either Failure a)
-    go (SimTrace _ _ _ _ t)             = eval t
-    go (SimPORTrace _ _ _ _ _ t)        = eval t
-    go (TraceRacesFound _ t)            = eval t
-    go (TraceMainReturn _ _ _ tids@(_:_))
-                               | strict = pure $ Left (FailureSloppyShutdown tids)
-    go (TraceMainReturn _ _ x _)        = pure $ Right x
-    go (TraceMainException _ _ e _)     = pure $ Left (FailureException e)
-    go (TraceDeadlock   _   threads)    = pure $ Left (FailureDeadlock threads)
-    go TraceLoop{}                      = error "Impossible: traceResult TraceLoop{}"
-    go (TraceInternalError msg)         = pure $ Left (FailureInternal msg)
+    -- The result at the end of the trace.  The trace is walked to its end by
+    -- `traceEnd`, under the single handler above, rather than one for each
+    -- event.  `Nothing` stands for `Loop`.
+    result :: SimResult a -> Maybe (Either Failure a)
+    result (MainReturn _ _ _ tids@(_:_))
+                                   | strict = Just $ Left (FailureSloppyShutdown tids)
+    result (MainReturn _ _ x _)             = Just $ Right x
+    result (MainException _ _ e _)          = Just $ Left (FailureException e)
+    result (Deadlock   _   threads)         = Just $ Left (FailureDeadlock threads)
+    result Loop                             = Nothing
+    result (InternalError msg)              = Just $ Left (FailureInternal msg)
 
 -- | Turn 'SimTrace' into a list of timestamped events.
 --
