@@ -135,12 +135,6 @@ isThreadDone t = case threadStatus t of
 threadStepId :: Thread s a -> (IOSimThreadId, Int)
 threadStepId Thread{ threadId, threadStep } = (threadId, threadStep)
 
-isRacyThreadId :: IOSimThreadId -> Bool
-isRacyThreadId (RacyThreadId _)        = True
-isRacyThreadId (ThreadId _)            = False
-isRacyThreadId (RacyTimerThreadId _ _) = True
-isRacyThreadId (TimerThreadId _ _)     = False
-
 isNotRacyThreadId :: IOSimThreadId -> Bool
 isNotRacyThreadId = not . isRacyThreadId
 
@@ -238,11 +232,6 @@ timerThreadId Thread { threadId, threadRacy } n =
                | otherwise  = TimerThreadId     is n
     firesATimer = error ("timerThreadId: " ++ ppIOSimThreadId threadId
                          ++ " fires a timer, it does not create one")
-
-isTimerThreadId :: IOSimThreadId -> Bool
-isTimerThreadId RacyTimerThreadId {} = True
-isTimerThreadId TimerThreadId {}     = True
-isTimerThreadId _                    = False
 
 instance Hashable a => Hashable (Down a)
 

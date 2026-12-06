@@ -52,6 +52,84 @@ import Test.QuickCheck.Property as QC
 import Test.Tasty hiding (after)
 import Test.Tasty.QuickCheck
 
+--
+-- IOSimThreadId
+--
+
+-- | A copy of `IOSimThreadId` with derived `Eq` and `Ord`, to check its
+-- hand-written instances.
+data DerivedThreadId =
+    DRacyThreadId [Int]
+  | DThreadId     [Int]
+  | DRacyTimerThreadId [Int] Int
+  | DTimerThreadId     [Int] Int
+  deriving (Eq, Ord, Show)
+
+toDerivedThreadId :: IOSimThreadId -> DerivedThreadId
+toDerivedThreadId (RacyThreadId is)        = DRacyThreadId is
+toDerivedThreadId (ThreadId is)            = DThreadId is
+toDerivedThreadId (RacyTimerThreadId is n) = DRacyTimerThreadId is n
+toDerivedThreadId (TimerThreadId is n)     = DTimerThreadId is n
+
+fromDerivedThreadId :: DerivedThreadId -> IOSimThreadId
+fromDerivedThreadId (DRacyThreadId is)        = RacyThreadId is
+fromDerivedThreadId (DThreadId is)            = ThreadId is
+fromDerivedThreadId (DRacyTimerThreadId is n) = RacyTimerThreadId is n
+fromDerivedThreadId (DTimerThreadId is n)     = TimerThreadId is n
+
+-- | Pairs of thread ids which often share a constructor, a prefix of their
+-- paths or a timer number, so that every clause of `compare` is exercised.
+genThreadIdPair :: Gen (DerivedThreadId, DerivedThreadId)
+genThreadIdPair = do
+    prefix <- path
+    (,) <$> threadId prefix <*> threadId prefix
+  where
+    path = do
+      n <- choose (0, 4)
+      vectorOf n element
+    -- `ThreadId [-1]` is used in traces; ids are packed with elements in
+    -- `[-(2^31 - 1), 2^31 - 1]`.
+    element = frequency [ (8, choose (-1, 3))
+                        , (1, elements [-0x7fffffff, 0x7fffffff, 0xffff, 0x10000])
+                        ]
+    threadId prefix = do
+      is <- frequency [ (1, path)
+                      , (3, (prefix ++) <$> path)
+                      , (2, pure prefix)
+                      ]
+      n  <- element
+      elements [ DRacyThreadId is
+               , DThreadId is
+               , DRacyTimerThreadId is n
+               , DTimerThreadId is n
+               ]
+
+prop_threadId_roundtrip :: Property
+prop_threadId_roundtrip =
+    forAll (fst <$> genThreadIdPair) $ \d ->
+      let a = fromDerivedThreadId d in
+           toDerivedThreadId a === d
+      .&&. show a === drop 1 (show d)
+      .&&. showsPrec 11 a "" === "(" ++ drop 2 (showsPrec 11 d "")
+
+prop_threadId_eq :: Property
+prop_threadId_eq =
+    forAll genThreadIdPair $ \(da, db) ->
+      let a = fromDerivedThreadId da
+          b = fromDerivedThreadId db
+      in (a == b) === (da == db)
+
+prop_threadId_ord :: Property
+prop_threadId_ord =
+    forAll genThreadIdPair $ \(da, db) ->
+      let a = fromDerivedThreadId da
+          b = fromDerivedThreadId db
+      in   compare a b === compare da db
+      .&&. (a <  b)    === (da <  db)
+      .&&. (a <= b)    === (da <= db)
+      .&&. (a >  b)    === (da >  db)
+      .&&. (a >= b)    === (da >= db)
+
 tests :: TestTree
 tests =
   testGroup "IOSim"
@@ -90,6 +168,11 @@ tests =
   , testGroup "QuickCheck"
     [ testProperty "timeout: discardAfter"  unit_discardAfter
     , testProperty "timeout: within"        unit_within
+    ]
+  , testGroup "IOSimThreadId"
+    [ testProperty "round trip and Show"    prop_threadId_roundtrip
+    , testProperty "Eq as derived"          prop_threadId_eq
+    , testProperty "Ord as derived"         prop_threadId_ord
     ]
   , testProperty "threadId order (IOSim)"   (withNumTests 1000 prop_threadId_order_order_Sim)
   , testProperty "forkIO order (IOSim)"     (withNumTests 1000 prop_fork_order_ST)

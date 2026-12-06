@@ -68,6 +68,8 @@ library
                        io-classes:{io-classes,strict-stm,si-timers}
                                         ^>=1.11,
                        exceptions        >=0.10,
+                       binary,
+                       bytestring,
                        containers,
                        deepseq,
                        hashable,
