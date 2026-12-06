@@ -316,7 +316,7 @@ data SimState s a = SimState {
        racyByLabel      :: Maybe ThreadLabel -> Bool,
        -- | put debugging information in the trace: the races after each
        -- step (`EventRaces`) and the vector clocks of the steps
-       -- (`EventEffect`), see `traceRacesEvent` and `traceEffectEvent`
+       -- (`EventEffect`), see `stepEvents`
        traceDebug       :: !Bool
 
      }
@@ -345,49 +345,57 @@ initialState =
   where
     epoch1970 = UTCTime (fromGregorian 1970 1 1) 0
 
--- | Put the races after a step in the trace, but only when debugging
--- (`explorationDebugLevel` 2 or more).  Each `EventRaces` holds the whole
--- `Races`, which is rebuilt at every step, so a trace which keeps them, e.g.
--- in a test, keeps every intermediate `Races`.
-traceRacesEvent :: SimState s a
-                -> SI.Time
-                -> IOSimThreadId
-                -> Int
-                -> Maybe ThreadLabel
-                -> Races
-                -> SimTrace b -> SimTrace b
---
--- The event is built strictly, see `traceEffectEvent`.
-traceRacesEvent SimState { traceDebug } time tid tstep tlbl races trace
-  | traceDebug = let !ev = SimPOREvent time tid tstep tlbl (EventRaces races)
-                 in Trace.Cons ev trace
-  | otherwise  = trace
+-- | The events which follow a step: its `EventEffect`, and its `EventRaces`
+-- when debugging.
+data StepEvents = StepEffect      !SimEvent
+                | StepEffectRaces !SimEvent !SimEvent
 
--- | Put the effect of a step in the trace, with the vector clock of the step
--- only when debugging (`explorationDebugLevel` 2 or more).  A trace which
--- keeps the events would otherwise keep a vector clock for every step.
-traceEffectEvent :: SimState s a
-                 -> SI.Time
-                 -> IOSimThreadId
-                 -> Int
-                 -> Maybe ThreadLabel
-                 -> VectorClock
-                 -> Effect
-                 -> SimTrace b -> SimTrace b
+-- | The events which follow a step.  Only when debugging
+-- (`explorationDebugLevel` 2 or more) the `EventEffect` holds the vector clock
+-- of the step, and the `EventRaces` the races after it: a trace which keeps
+-- the events, e.g. in a test, would otherwise keep a vector clock and the
+-- whole `Races` for every step.
+--
+-- Bind the result strictly (@let !evs = stepEvents ...@) before the trace
+-- which follows the step is built, and add the events with `traceStepEvents`.
+-- The closure which builds that trace then keeps only the events, not
+-- everything which is needed to build them, and no thunks are allocated for
+-- the events which are not used.
+stepEvents :: SimState s a
+           -> SI.Time
+           -> IOSimThreadId
+           -> Int
+           -> Maybe ThreadLabel
+           -> VectorClock
+           -> Effect
+           -> Races
+           -> StepEvents
+stepEvents simstate@SimState { traceDebug } time tid tstep tlbl vClock eff races
+  | traceDebug = StepEffectRaces (effectEvent simstate time tid tstep tlbl vClock eff)
+                                 (SimPOREvent time tid tstep tlbl (EventRaces races))
+  | otherwise  = StepEffect      (effectEvent simstate time tid tstep tlbl vClock eff)
+
+-- | The `EventEffect` of a step, with its vector clock only when debugging,
+-- see `stepEvents`.
 --
 -- The guards must not go inside of the `EventEffect`: its fields are lazy, so
 -- the event would hold a thunk which keeps the vector clock.
---
--- The events are built strictly: GHC would otherwise float each of them out
--- of the lazy `ST` continuation as a thunk, which every step allocates,
--- whichever is used.
-traceEffectEvent SimState { traceDebug } time tid tstep tlbl vClock eff trace
-  | traceDebug = let !ev = SimPOREvent time tid tstep tlbl
-                                       (EventEffect (Just vClock) eff)
-                 in Trace.Cons ev trace
-  | otherwise  = let !ev = SimPOREvent time tid tstep tlbl
-                                       (EventEffect Nothing eff)
-                 in Trace.Cons ev trace
+effectEvent :: SimState s a
+            -> SI.Time
+            -> IOSimThreadId
+            -> Int
+            -> Maybe ThreadLabel
+            -> VectorClock
+            -> Effect
+            -> SimEvent
+effectEvent SimState { traceDebug } time tid tstep tlbl vClock eff
+  | traceDebug = SimPOREvent time tid tstep tlbl (EventEffect (Just vClock) eff)
+  | otherwise  = SimPOREvent time tid tstep tlbl (EventEffect Nothing eff)
+
+traceStepEvents :: StepEvents -> SimTrace b -> SimTrace b
+traceStepEvents (StepEffect eff)            trace = Trace.Cons eff trace
+traceStepEvents (StepEffectRaces eff races) trace = Trace.Cons eff
+                                                  $ Trace.Cons races trace
 
 invariant :: Maybe (Thread s a) -> SimState s a -> x -> x
 {-# INLINE invariant #-}
@@ -509,9 +517,9 @@ scheduleAction
           let -- the last step of the main thread can race with earlier steps,
               -- as the last step of any other thread does
               races' = updateRaces thread simstate
+              !evs   = stepEvents simstate time tid tstep tlbl vClock effect races'
           in return $ SimPORTrace time tid tstep tlbl EventThreadFinished
-                    $ traceEffectEvent simstate time tid tstep tlbl vClock effect
-                    $ traceRacesEvent simstate time tid tstep tlbl races'
+                    $ traceStepEvents evs
                     $ traceFinalRacesFound simstate { races = races' }
                     $ TraceMainReturn time (Labelled tid tlbl) x
                                            ( labelledThreads
@@ -659,6 +667,8 @@ scheduleAction
               (thread', eff)  = stepThread thread1
               control'        = advanceControl (threadStepId thread0') control
               races'          = updateRaces thread0' simstate
+              !evs            = stepEvents simstate time tid tstep tlbl
+                                           (threadVClock thread0') eff races'
           trace <- schedule thread'
                             simstate{ races = races',
                                       control = control',
@@ -667,9 +677,7 @@ scheduleAction
                   SimPORTrace time tid tstep tlbl (EventMask maskst') $
                   traceMany [ (time, tid, tstep, tlbl, EventMask MaskedUninterruptible)
                             | needMask ] $
-                  traceEffectEvent simstate time tid tstep tlbl (threadVClock thread0') eff $
-                  traceRacesEvent simstate time tid tstep tlbl races' $
-                  trace)
+                  traceStepEvents evs trace)
 
         (Left isMain, timers'', locks)
           -- We unwound and did not find any suitable exception handler, so we
@@ -679,11 +687,11 @@ scheduleAction
                 -- the step which raises the exception can race with earlier
                 -- steps, e.g. with the `throwTo` which threw it
                 races'  = updateRaces thread simstate
+                !evs    = stepEvents simstate time tid tstep tlbl vClock effect races'
             -- An unhandled exception in the main thread terminates the program
             return (SimPORTrace time tid tstep tlbl (EventThrow e) $
                     SimPORTrace time tid tstep tlbl (EventThreadUnhandled e) $
-                    traceEffectEvent simstate time tid tstep tlbl vClock effect $
-                    traceRacesEvent simstate time tid tstep tlbl races' $
+                    traceStepEvents evs $
                     traceFinalRacesFound simstate { threads = Map.insert tid thread' threads,
                                                     races   = races' } $
                     TraceMainException time (Labelled tid tlbl) e
@@ -1284,10 +1292,10 @@ deschedule Yield thread@Thread { threadId     = tid,
         runqueue'      = insertThread thread' runqueue
         threads'       = Map.insert tid thread' threads
         control'       = advanceControl (threadStepId thread) control
-        races'         = updateRaces thread simstate in
+        races'         = updateRaces thread simstate
+        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races' in
 
-    traceEffectEvent simstate time tid tstep tlbl vClock eff .
-    traceRacesEvent simstate time tid tstep tlbl races' <$>
+    traceStepEvents evs <$>
     reschedule simstate { runqueue = runqueue',
                           threads  = threads',
                           races    = races',
@@ -1315,10 +1323,10 @@ deschedule Interruptable thread0@Thread{threadId      = tid,
                | otherwise          = thread0
         vClock         = threadVClock thread
         (thread', eff) = stepThread thread
-        races' = updateRaces thread simstate in
+        races' = updateRaces thread simstate
+        !evs   = stepEvents simstate time tid tstep tlbl vClock eff races' in
 
-    traceEffectEvent simstate time tid tstep tlbl vClock eff .
-    traceRacesEvent simstate time tid tstep tlbl races' <$>
+    traceStepEvents evs <$>
     schedule thread'
              simstate{ races   = races',
                        control = advanceControl (threadStepId thread) control }
@@ -1354,10 +1362,10 @@ deschedule (Blocked blockedReason) thread@Thread{ threadId      = tid,
         vClock         = threadVClock thread1
         (thread', eff) = stepThread thread1
         threads'       = Map.insert (threadId thread') thread' threads
-        races'         = updateRaces thread1 simstate in
+        races'         = updateRaces thread1 simstate
+        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races' in
 
-    traceEffectEvent simstate time tid tstep tlbl vClock eff .
-    traceRacesEvent simstate time tid tstep tlbl races' <$>
+    traceStepEvents evs <$>
     reschedule simstate { threads = threads',
                           races   = races',
                           control = advanceControl (threadStepId thread1) control }
@@ -1388,6 +1396,7 @@ deschedule Terminated thread0@Thread { threadId = tid, threadStep = tstep, threa
           | otherwise           = ( Map.insert tid thread' threads
                                   , tid : finishedThreads )
         races'         = threadTerminatesRaces tid $ updateRaces thread { threadEffect = effect' } simstate
+        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races'
     !trace <- reschedule simstate' { races           = races',
                                      control         = advanceControl (threadStepId thread) control,
                                      threads         = threads',
@@ -1397,8 +1406,7 @@ deschedule Terminated thread0@Thread { threadId = tid, threadStep = tstep, threa
                [ (time, tid', (-1), tlbl', EventThrowToWakeup)
                | tid' <- unblocked
                , let tlbl' = lookupThreadLabel tid' threads ]
-          $ traceEffectEvent simstate time tid tstep tlbl vClock eff
-          $ traceRacesEvent simstate time tid tstep tlbl races'
+          $ traceStepEvents evs
             trace
 
 deschedule Sleep thread@Thread { threadId = tid , threadEffect = effect' }
@@ -1452,10 +1460,11 @@ schedulePendingThrowToAndDeschedule thread0
                          }
         (unblocked,
          simstate') = unblockThreads False vClock [l_labelled tid'] simstate
+        !ev = effectEvent simstate time tid tstep tlbl vClock effect'
     -- the thread is stepped when we Yield
     !trace <- deschedule Yield thread' simstate'
     return $ SimPORTrace time tid tstep tlbl (EventThrowToUnmasked tid')
-           $ traceEffectEvent simstate time tid tstep tlbl vClock effect'
+           $ Trace.Cons ev
            -- TODO: step
            $ traceMany [ (time, tid'', (-1), tlbl'', EventThrowToWakeup)
                        | tid'' <- unblocked
