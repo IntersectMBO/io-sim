@@ -1293,13 +1293,16 @@ deschedule Yield thread@Thread { threadId     = tid,
         threads'       = Map.insert tid thread' threads
         control'       = advanceControl (threadStepId thread) control
         races'         = updateRaces thread simstate
-        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races' in
+        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races'
+        -- `reschedule` always needs the new state, so evaluate it here: the
+        -- lazy `reschedule simstate'` argument of `<$>` then holds its
+        -- evaluated fields, not everything needed to compute them.
+        !simstate'     = simstate { runqueue = runqueue',
+                                    threads  = threads',
+                                    races    = races',
+                                    control  = control' } in
 
-    traceStepEvents evs <$>
-    reschedule simstate { runqueue = runqueue',
-                          threads  = threads',
-                          races    = races',
-                          control  = control' }
+    traceStepEvents evs <$> reschedule simstate'
 
 deschedule Interruptable thread@Thread { threadMasking = Unmasked
                                        , threadThrowTo = _ : _ }
@@ -1319,17 +1322,18 @@ deschedule Interruptable thread0@Thread{threadId      = tid,
     -- Either way, just carry on.
     -- Record a step, though, in case on replay there is an async exception.
     let -- if it is unmasked, the thread checked its pending async exceptions
-        thread | maskst == Unmasked = checkPendingThrowTo thread0
-               | otherwise          = thread0
+        !thread | maskst == Unmasked = checkPendingThrowTo thread0
+                | otherwise          = thread0
         vClock         = threadVClock thread
         (thread', eff) = stepThread thread
         races' = updateRaces thread simstate
-        !evs   = stepEvents simstate time tid tstep tlbl vClock eff races' in
+        !evs   = stepEvents simstate time tid tstep tlbl vClock eff races'
+        -- As in the `Yield` case: `schedule` always needs the new state, so
+        -- build it here rather than in the lazy argument of `<$>`.
+        !simstate' = simstate{ races   = races',
+                               control = advanceControl (threadStepId thread) control } in
 
-    traceStepEvents evs <$>
-    schedule thread'
-             simstate{ races   = races',
-                       control = advanceControl (threadStepId thread) control }
+    traceStepEvents evs <$> schedule thread' simstate'
 
 deschedule (Blocked _blockedReason) thread@Thread { threadId      = tid
                                                   , threadStep    = tstep
@@ -1357,18 +1361,20 @@ deschedule (Blocked blockedReason) thread@Thread{ threadId      = tid,
         -- a blocking operation is an interruptible point, unless the thread is
         -- `MaskedUninterruptible`: the thread checked its pending async
         -- exceptions (there are none, see the previous clause)
-        thread1 | maskst /= MaskedUninterruptible = checkPendingThrowTo thread0
-                | otherwise                       = thread0
+        !thread1 | maskst /= MaskedUninterruptible = checkPendingThrowTo thread0
+                 | otherwise                       = thread0
         vClock         = threadVClock thread1
         (thread', eff) = stepThread thread1
         threads'       = Map.insert (threadId thread') thread' threads
         races'         = updateRaces thread1 simstate
-        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races' in
+        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races'
+        -- As in the `Yield` case: `reschedule` always needs the new state, so
+        -- build it here rather than in the lazy argument of `<$>`.
+        !simstate'     = simstate { threads = threads',
+                                    races   = races',
+                                    control = advanceControl (threadStepId thread1) control } in
 
-    traceStepEvents evs <$>
-    reschedule simstate { threads = threads',
-                          races   = races',
-                          control = advanceControl (threadStepId thread1) control }
+    traceStepEvents evs <$> reschedule simstate'
 
 deschedule Terminated thread0@Thread { threadId = tid, threadStep = tstep, threadLabel = tlbl }
                                simstate@SimState{ curTime = time, control,
@@ -1632,11 +1638,14 @@ unblockThreads :: forall s a.
 unblockThreads !onlySTM vClock wakeup simstate@SimState {runqueue, threads} =
     -- To preserve our invariants (that threadBlocked is correct)
     -- we update the runqueue and threads together here
-    ( unblockedIds
-    , simstate { runqueue = foldr insertThread runqueue unblocked,
-                 threads  = threads'
-               })
+    (unblockedIds, simstate')
   where
+    -- Built eagerly: every caller uses the new state, and a lazy one would
+    -- hold all the fields of `simstate`.
+    !simstate' = simstate { runqueue = foldr insertThread runqueue unblocked,
+                            threads  = threads'
+                          }
+
     -- can only unblock if the thread exists and is blocked (not running)
     unblocked :: [Thread s a]
     !unblocked = [ thread
