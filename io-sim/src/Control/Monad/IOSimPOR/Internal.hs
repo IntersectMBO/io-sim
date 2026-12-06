@@ -2566,7 +2566,7 @@ stepThread thread@Thread { threadId     = tid,
 -- with it.
 updateRaces :: Thread s a -> SimState s a -> Races
 updateRaces thread@Thread { threadId = tid }
-            SimState{ control, threads, races = races@Races { activeRaces } } =
+            SimState{ control, threads, races } =
     let
         newStep@Step{ stepEffect = newEffect } = currentStep thread
 
@@ -2670,34 +2670,48 @@ updateRaces thread@Thread { threadId = tid }
                           stepInfoRaces      = stepInfoRaces'
                         }
 
-        activeRaces' :: [StepInfo]
-        !activeRaces' =
-          case newStepInfo of
-            Nothing ->       updateStepInfo <$> activeRaces
-            Just si -> si : (updateStepInfo <$> activeRaces)
+    in case normalizeRaces updateStepInfo races of
+         races'@Races { activeRaces = activeRaces' } ->
+           case newStepInfo of
+             Nothing -> races'
+             -- `si` is concurrent with some threads, so it is active
+             Just si -> races' { activeRaces = si : activeRaces' }
 
-    in normalizeRaces races { activeRaces = activeRaces' }
 
+-- | Update each of the `activeRaces`, and retire the ones which are no longer
+-- concurrent with any thread: into `completeRaces` if some steps race with
+-- them, otherwise they are dropped.  The order of the `activeRaces` is kept,
+-- and the retired ones are put, in order, in front of the `completeRaces`.
+--
+-- It runs once for each step, so it is done in a single pass which allocates
+-- only the resulting lists.
+normalizeRaces :: (StepInfo -> StepInfo) -> Races -> Races
+normalizeRaces update Races{ activeRaces, completeRaces } = go activeRaces
+  where
+    go :: [StepInfo] -> Races
+    go [] = Races { activeRaces = [], completeRaces }
+    go (stepInfo : stepInfos) =
+      case go stepInfos of
+        races@Races { activeRaces = active, completeRaces = complete }
+          | not (Set.null stepInfoConcurrent)
+          -> races { activeRaces = stepInfo' : active }
 
-normalizeRaces :: Races -> Races
-normalizeRaces Races{ activeRaces, completeRaces } =
-  let !activeRaces'   =   filter (not . null . stepInfoConcurrent) activeRaces
-      !completeRaces' = ( filter (not . null . stepInfoRaces)
-                        . filter (null . stepInfoConcurrent)
-                        $ activeRaces
-                        )
-                     ++ completeRaces
-  in Races{ activeRaces   = activeRaces',
-            completeRaces = completeRaces' }
+          | not (null stepInfoRaces)
+          -> races { completeRaces = stepInfo' : complete }
+
+          | otherwise
+          -> races
+      where
+        stepInfo'@StepInfo { stepInfoConcurrent, stepInfoRaces } = update stepInfo
 
 
 -- When a thread terminates, we remove it from the concurrent thread
 -- sets of active races.
 threadTerminatesRaces :: IOSimThreadId -> Races -> Races
-threadTerminatesRaces tid races@Races{ activeRaces } =
-  let activeRaces' = [ s{stepInfoConcurrent = Set.delete tid stepInfoConcurrent}
-                     | s@StepInfo{ stepInfoConcurrent } <- activeRaces ]
-  in normalizeRaces $ races{ activeRaces = activeRaces' }
+threadTerminatesRaces tid =
+  normalizeRaces
+    (\s@StepInfo{ stepInfoConcurrent } ->
+      s { stepInfoConcurrent = Set.delete tid stepInfoConcurrent })
 
 -- We assume that steps do not race with later steps after a quiescent
 -- period. Quiescent periods end when simulated time advances, thus we
