@@ -24,6 +24,9 @@
   a test which kept the trace kept all of them, which doubled the memory of
   an exploration.  Tests which cut a trace after a number of events now
   cover more steps of the simulation.
+* `EventEffect` holds a `Maybe VectorClock`: `IOSimPOR` puts the vector clock
+  of a step in the trace only when exploring with `explorationDebugLevel` 2
+  or more.  A test which kept the trace kept a vector clock for every step.
 
 ### Non-breaking changes
 
