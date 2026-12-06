@@ -126,7 +126,7 @@ onlyReadEffect e = e { effectReads         = effectReads mempty
 -- `racingSteps`.
 --
 racingEffects :: Effect -> Effect -> Bool
-racingEffects e e' =
+racingEffects !e !e' =
 
        -- both effects throw to the same threads
        effectThrows e `intersects` effectThrows e'
@@ -145,8 +145,14 @@ racingEffects e e' =
     || effectWakeup e' `intersects` effectThrows e
 
   where
+    -- `Set.disjoint` returns `True` when either set is empty, but it is not an
+    -- INLINABLE function, so check for empty sets here to avoid the call: most
+    -- effect sets are empty.
+    -- https://github.com/haskell/containers/pull/1285
     intersects :: Ord a => Set a -> Set a -> Bool
-    intersects a b = not $ a `Set.disjoint` b
+    intersects a b = not (Set.null a)
+                  && not (Set.null b)
+                  && not (a `Set.disjoint` b)
 
 ---
 --- Schedules
