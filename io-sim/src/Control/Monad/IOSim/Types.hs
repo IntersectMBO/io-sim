@@ -1215,7 +1215,8 @@ data SimEventType
   -- showing compact information about thread execution.
   | EventRaces Races
   -- ^ /IOSimPOR/ event: races.  Races are updated while we execute
-  -- a simulation.  Useful for debugging IOSimPOR.
+  -- a simulation.  Useful for debugging IOSimPOR.  Only in the trace of an
+  -- exploration with `explorationDebugLevel` 2 or more.
   deriving Show
 
 unsafeEvaluateString :: String -> String -> String
@@ -1429,7 +1430,10 @@ data ExplorationOptions = ExplorationOptions{
     --
     -- level 0: don't show any output,
     -- level 1: show simulation trace with discovered schedules
-    -- level 2: show simulation trace with discovered schedules and races
+    -- level 2: show simulation trace with discovered schedules and races;
+    --          the trace also contains `EventRaces` after each step, which
+    --          holds the races as they were then, so a trace which is kept
+    --          (e.g. by a test) uses much more memory
     --
     -- NOTE: discovered schedules & races are not exposed to the user in the
     -- callback of `exploreSimTrace` or in the output of `controlSimTrace`.

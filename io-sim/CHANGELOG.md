@@ -18,6 +18,12 @@
   `Eq`, `Ord` and `Show` agree with the derived ones of the old data type, but
   its `Generic` representation and its hashes are different.  Path elements
   and timer numbers must be in `[-(2^31 - 1), 2^31 - 1]`.
+* `IOSimPOR` puts `EventRaces` in the trace only when exploring with
+  `explorationDebugLevel` 2 or more, and never in the trace of
+  `controlSimTrace`.  Each one held the races as they were after a step, so
+  a test which kept the trace kept all of them, which doubled the memory of
+  an exploration.  Tests which cut a trace after a number of events now
+  cover more steps of the simulation.
 
 ### Non-breaking changes
 

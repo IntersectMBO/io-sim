@@ -65,6 +65,7 @@ tests =
   [ testGroup "schedule exploration"
     [ testProperty "propSimulates"    propSimulates
     , testProperty "propExploration"  propExploration
+    , testProperty "no EventRaces"    unit_no_EventRaces
     , testGroup "issue113"
       [ testProperty "wakeup"         unit_issue113_wakeup
       , testProperty "racy"           unit_issue113_racy
@@ -506,6 +507,26 @@ propExploration cmp (Shrink2 ts@(Tasks tasks)) =
                            -> counterexample msg False
                Left _      -> property True
 
+
+-- | Unless `explorationDebugLevel` is 2 or more, the trace does not contain
+-- `EventRaces`: each one holds the races as they were after a step, so a test
+-- which keeps the trace would keep all of them.
+--
+unit_no_EventRaces :: Property
+unit_no_EventRaces =
+    exploreSimTrace id experiment $ \_ trace ->
+      let events = [ e | (_, _, _, e) <- traceEvents trace ]
+      in counterexample (Trace.ppTrace show (ppSimEvent 0 0 0) trace)
+       $ not (null events)
+         .&&. null [ () | EventRaces {} <- events ]
+  where
+    experiment :: IOSim s Int
+    experiment = do
+      exploreRaces
+      v <- newTVarIO 0
+      forM_ [1, 2] $ \i -> forkIO (atomically (writeTVar v i))
+      threadDelay 1
+      readTVarIO v
 
 -- | This is a counterexample for a fix included in the commit: "io-sim-por:
 -- fixed counterexample in issue #113".  There was a missing wakeup effect when

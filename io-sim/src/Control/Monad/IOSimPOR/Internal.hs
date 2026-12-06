@@ -313,7 +313,10 @@ data SimState s a = SimState {
        -- | limit on the computation time allowed per scheduling step, for
        -- catching infinite loops etc
        perStepTimeLimit :: Maybe Int,
-       racyByLabel      :: Maybe ThreadLabel -> Bool
+       racyByLabel      :: Maybe ThreadLabel -> Bool,
+       -- | put the races after each step in the trace (`EventRaces`), see
+       -- `traceRacesEvent`
+       traceDebug       :: !Bool
 
      }
 
@@ -335,10 +338,29 @@ initialState =
       control  = ControlDefault,
       control0 = ControlDefault,
       perStepTimeLimit = Nothing,
-      racyByLabel = const False
+      racyByLabel = const False,
+      traceDebug = False
     }
   where
     epoch1970 = UTCTime (fromGregorian 1970 1 1) 0
+
+-- | Put the races after a step in the trace, but only when debugging
+-- (`explorationDebugLevel` 2 or more).  Each `EventRaces` holds the whole
+-- `Races`, which is rebuilt at every step, so a trace which keeps them, e.g.
+-- in a test, keeps every intermediate `Races`.
+traceRacesEvent :: SimState s a
+                -> SI.Time
+                -> IOSimThreadId
+                -> Int
+                -> Maybe ThreadLabel
+                -> Races
+                -> SimTrace b -> SimTrace b
+--
+-- The event is built strictly, see `traceEffectEvent`.
+traceRacesEvent SimState { traceDebug } time tid tstep tlbl races trace
+  | traceDebug = let !ev = SimPOREvent time tid tstep tlbl (EventRaces races)
+                 in Trace.Cons ev trace
+  | otherwise  = trace
 
 invariant :: Maybe (Thread s a) -> SimState s a -> x -> x
 {-# INLINE invariant #-}
@@ -462,7 +484,7 @@ scheduleAction
               races' = updateRaces thread simstate
           in return $ SimPORTrace time tid tstep tlbl EventThreadFinished
                     $ SimPORTrace time tid tstep tlbl (EventEffect vClock effect)
-                    $ SimPORTrace time tid tstep tlbl (EventRaces races')
+                    $ traceRacesEvent simstate time tid tstep tlbl races'
                     $ traceFinalRacesFound simstate { races = races' }
                     $ TraceMainReturn time (Labelled tid tlbl) x
                                            ( labelledThreads
@@ -619,7 +641,7 @@ scheduleAction
                   traceMany [ (time, tid, tstep, tlbl, EventMask MaskedUninterruptible)
                             | needMask ] $
                   SimPORTrace time tid tstep tlbl (EventEffect (threadVClock thread0') eff) $
-                  SimPORTrace time tid tstep tlbl (EventRaces races') $
+                  traceRacesEvent simstate time tid tstep tlbl races' $
                   trace)
 
         (Left isMain, timers'', locks)
@@ -634,7 +656,7 @@ scheduleAction
             return (SimPORTrace time tid tstep tlbl (EventThrow e) $
                     SimPORTrace time tid tstep tlbl (EventThreadUnhandled e) $
                     SimPORTrace time tid tstep tlbl (EventEffect vClock effect) $
-                    SimPORTrace time tid tstep tlbl (EventRaces races') $
+                    traceRacesEvent simstate time tid tstep tlbl races' $
                     traceFinalRacesFound simstate { threads = Map.insert tid thread' threads,
                                                     races   = races' } $
                     TraceMainException time (Labelled tid tlbl) e
@@ -1238,7 +1260,7 @@ deschedule Yield thread@Thread { threadId     = tid,
         races'         = updateRaces thread simstate in
 
     SimPORTrace time tid tstep tlbl (EventEffect vClock eff) .
-    SimPORTrace time tid tstep tlbl (EventRaces races') <$>
+    traceRacesEvent simstate time tid tstep tlbl races' <$>
     reschedule simstate { runqueue = runqueue',
                           threads  = threads',
                           races    = races',
@@ -1269,7 +1291,7 @@ deschedule Interruptable thread0@Thread{threadId      = tid,
         races' = updateRaces thread simstate in
 
     SimPORTrace time tid tstep tlbl (EventEffect vClock eff) .
-    SimPORTrace time tid tstep tlbl (EventRaces races') <$>
+    traceRacesEvent simstate time tid tstep tlbl races' <$>
     schedule thread'
              simstate{ races   = races',
                        control = advanceControl (threadStepId thread) control }
@@ -1308,7 +1330,7 @@ deschedule (Blocked blockedReason) thread@Thread{ threadId      = tid,
         races'         = updateRaces thread1 simstate in
 
     SimPORTrace time tid tstep tlbl (EventEffect vClock eff) .
-    SimPORTrace time tid tstep tlbl (EventRaces races') <$>
+    traceRacesEvent simstate time tid tstep tlbl races' <$>
     reschedule simstate { threads = threads',
                           races   = races',
                           control = advanceControl (threadStepId thread1) control }
@@ -1349,7 +1371,7 @@ deschedule Terminated thread0@Thread { threadId = tid, threadStep = tstep, threa
                | tid' <- unblocked
                , let tlbl' = lookupThreadLabel tid' threads ]
           $ SimPORTrace time tid tstep tlbl (EventEffect vClock eff)
-          $ SimPORTrace time tid tstep tlbl (EventRaces races')
+          $ traceRacesEvent simstate time tid tstep tlbl races'
             trace
 
 deschedule Sleep thread@Thread { threadId = tid , threadEffect = effect' }
@@ -1937,16 +1959,20 @@ runSimTraceST :: forall s a. IOSim s a -> ST s (SimTrace a)
 runSimTraceST mainAction =
     controlSimTraceST
       Nothing
+      0
       ControlDefault
       (const False)
       mainAction
 
 controlSimTraceST :: Maybe Int
+                  -> Int
+                  -- ^ debug level, see `explorationDebugLevel`; at 2 or more
+                  -- the trace contains `EventRaces`
                   -> ScheduleControl
                   -> (Maybe ThreadLabel -> Bool)
                   -> IOSim s a
                   -> ST s (SimTrace a)
-controlSimTraceST limit control racyByLabel mainAction =
+controlSimTraceST limit debugLevel control racyByLabel mainAction =
   SimPORTrace (curTime initialState)
               threadId
               0
@@ -1955,7 +1981,8 @@ controlSimTraceST limit control racyByLabel mainAction =
   <$> schedule mainThread initialState { control  = control,
                                          control0 = control,
                                          perStepTimeLimit = limit,
-                                         racyByLabel
+                                         racyByLabel,
+                                         traceDebug = debugLevel >= 2
                                        }
   where
     threadLabel = Just "main"
