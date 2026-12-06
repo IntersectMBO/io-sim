@@ -2634,10 +2634,14 @@ updateRaces thread@Thread { threadId = tid }
                 | otherwise     = newStep : stepInfoNonDep in
 
           if tid `Set.notMember` concurrent
-            then let
-                  in stepInfo { stepInfoConcurrent = lessConcurrent
-                              , stepInfoNonDep     = stepInfoNonDep'
-                              }
+            then if happensBefore
+                    -- `lessConcurrent` is a subset of `concurrent`
+                    && Set.size lessConcurrent == Set.size concurrent
+                   -- nothing changed, keep the record
+                   then stepInfo
+                   else stepInfo { stepInfoConcurrent = lessConcurrent
+                                 , stepInfoNonDep     = stepInfoNonDep'
+                                 }
 
             -- The core of IOSimPOR.  Detect if `newStep` is racing with any
             -- previous steps and update each `StepInfo`.
@@ -2711,7 +2715,11 @@ threadTerminatesRaces :: IOSimThreadId -> Races -> Races
 threadTerminatesRaces tid =
   normalizeRaces
     (\s@StepInfo{ stepInfoConcurrent } ->
-      s { stepInfoConcurrent = Set.delete tid stepInfoConcurrent })
+      let concurrent' = Set.delete tid stepInfoConcurrent in
+      -- keep the record if `tid` was not concurrent with the step
+      if Set.size concurrent' == Set.size stepInfoConcurrent
+        then s
+        else s { stepInfoConcurrent = concurrent' })
 
 -- We assume that steps do not race with later steps after a quiescent
 -- period. Quiescent periods end when simulated time advances, thus we
