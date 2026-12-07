@@ -149,6 +149,10 @@ tests =
                                               (unit_newTimeout_tie True)
       , testProperty "newTimeout fires when it is cancelled"
                                               unit_cancelTimeout_tie
+      , testProperty "registerDelay timers wake up an orElse"
+                                              unit_registerDelay_orElse
+      , testProperty "waitEither on asyncs which finish together"
+                                              unit_waitEither_tie
       , testProperty "threadDelay fires only if it was not interrupted"
                                               unit_threadDelay_fired_event
       , testProperty "newTimeout fires only if it was not cancelled"
@@ -1883,6 +1887,43 @@ unit_cancelTimeout_tie =
       -- a schedule in which it runs first would end before the canceller ran
       wait c
       return fired
+
+-- | Two `registerDelay` timers fire at the same time, and the main thread
+-- waits on both in an `orElse`.  In the default schedule, the timer which the
+-- first branch checks wakes the thread up, and the other one writes its `TVar`
+-- before the thread runs, so the thread takes the first branch.  But the other
+-- timer can wake it up first, and then the thread takes the second branch:
+-- IOSimPOR must explore both, although the write which does not wake the
+-- thread up does not race with what the thread reads.
+--
+unit_registerDelay_orElse :: Property
+unit_registerDelay_orElse =
+    once $ exploreSimResults experiment $ \results ->
+      counterexample ("explored results: " ++ show (Set.toList results)) $
+      results === Set.fromList ["a", "b"]
+  where
+    experiment :: IOSim s String
+    experiment = do
+      b <- registerDelay 1
+      a <- registerDelay 1
+      atomically $ (readTVar a >>= check >> return "a")
+          `orElse` (readTVar b >>= check >> return "b")
+
+-- | Like `unit_registerDelay_orElse`, but the `TVar`s are written by two
+-- threads which finish at the same time, and the main thread waits for either
+-- of them with `waitEither`.
+--
+unit_waitEither_tie :: Property
+unit_waitEither_tie =
+    once $ exploreSimResults experiment $ \results ->
+      counterexample ("explored results: " ++ show (Set.toList results)) $
+      results === Set.fromList [Left 'a', Right 'b']
+  where
+    experiment :: IOSim s (Either Char Char)
+    experiment = do
+      b <- async (threadDelay 1 >> return 'b')
+      a <- async (threadDelay 1 >> return 'a')
+      waitEither a b
 
 -- | A thread sleeps in `threadDelay` inside `mask_`, and another thread throws
 -- to it when the delay ends.  The trace reports that the delay fired only in

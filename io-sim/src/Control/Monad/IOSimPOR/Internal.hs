@@ -795,6 +795,7 @@ schedule thread@Thread{
         let effect' = effect
                    <> writeEffects written'
                    <> wakeupEffects wakeup
+                   <> waitsOnEffects threads wakeup
             thread' = thread { threadControl = ThreadControl k ctl
                              , threadEffect  = effect'
                              }
@@ -868,6 +869,7 @@ schedule thread@Thread{
                          <> readEffects read'
                          <> writeEffects written'
                          <> wakeupEffects unblocked
+                         <> waitsOnEffects threads unblocked
               thread'     = thread { threadControl = ThreadControl (k x) ctl,
                                      threadVClock  = vClock',
                                      threadEffect  = effect' }
@@ -2226,6 +2228,29 @@ threadsUnblockedByWrites written = do
                                 | (vid, tids) <- tidss
                                 , tid <- tids ]
   return (wakeup, wokeby)
+
+-- | An additional effect of the step whose writes unblock threads blocked in
+-- STM, besides `wakeupEffects`: the step reads all the `TVar`s which the
+-- unblocked threads wait on, although its transaction need not read them.
+-- Any step of another thread which writes one of those `TVar`s could have
+-- unblocked the thread instead; recording them as reads makes this step race
+-- with every such step.
+--
+-- Reversing such a race lets the other step unblock the thread; the thread's
+-- next step then races with this step's writes, and reversing that race runs
+-- the thread before them, so it sees a different state, e.g. takes the other
+-- branch of an `orElse`.
+--
+-- This is like `interruptEffect` of a `throwTo` which interrupts a blocked
+-- transaction.  The effects of the unblocked threads' own steps are not
+-- changed: only their wait sets are used.
+--
+waitsOnEffects :: Map IOSimThreadId (Thread s a) -> [IOSimThreadId] -> Effect
+waitsOnEffects threads tids =
+    mempty { effectReads = Set.unions [ threadWaitsOn thread
+                                      | tid <- tids
+                                      , Just thread <- [Map.lookup tid threads]
+                                      ] }
 
 ordNub :: Ord a => [a] -> [a]
 ordNub = go Set.empty
