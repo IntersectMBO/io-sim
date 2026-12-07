@@ -198,6 +198,13 @@ data SimA s a where
   GetThreadLabel :: IOSimThreadId -> (Maybe String -> SimA s b) -> SimA s b
 
   Atomically   :: STM  s a -> (a -> SimA s b) -> SimA s b
+  -- | `newTVarIO`, `newTMVarIO`, `newEmptyTMVarIO`, `newTQueueIO`,
+  -- `newTBQueueIO`: the same as `Atomically` of a `NewTVar`, without running
+  -- the STM interpreter.
+  NewTVarIO    :: (VarId -> TVarId) -> a -> (TVar s a -> SimA s b) -> SimA s b
+  -- | `readTVarIO`: the same as `Atomically` of a `readTVar`, without running
+  -- the STM interpreter.
+  ReadTVarIO   :: TVar s a -> (a -> SimA s b) -> SimA s b
 
   ThrowTo      :: SomeException -> IOSimThreadId -> SimA s a -> SimA s a
   SetMaskState :: MaskingState  -> IOSim s a -> (a -> SimA s b) -> SimA s b
@@ -537,6 +544,15 @@ instance MonadSTM (IOSim s) where
   type TChan     (IOSim s) = TChanDefault (IOSim s)
 
   atomically action = IOSim $ oneShot $ \k -> Atomically action k
+  newTVarIO       x = IOSim $ oneShot $ \k -> NewTVarIO TVarId x k
+  readTVarIO   tvar = IOSim $ oneShot $ \k -> ReadTVarIO tvar k
+  newTMVarIO      x = IOSim $ oneShot $ \k -> NewTVarIO TMVarId (Just x) (k . TMVar)
+  newEmptyTMVarIO   = IOSim $ oneShot $ \k -> NewTVarIO TMVarId Nothing (k . TMVar)
+  newTQueueIO       = IOSim $ oneShot $ \k -> NewTVarIO TQueueId ([], []) (k . TQueue)
+  newTBQueueIO size | size >= fromIntegral (maxBound :: Int)
+                    = error "newTBQueueIO: size larger than Int"
+                    | otherwise
+                    = IOSim $ oneShot $ \k -> NewTVarIO TBQueueId ([], 0, [], size) (k . (`TBQueue` size))
 
   newTVar         x = STM $ oneShot $ \k -> NewTVar TVarId Nothing x k
   readTVar   tvar   = STM $ oneShot $ \k -> ReadTVar tvar k
@@ -544,7 +560,7 @@ instance MonadSTM (IOSim s) where
   retry             = STM $ oneShot $ \_ -> Retry
   orElse        a b = STM $ oneShot $ \k -> OrElse (runSTM a) (runSTM b) k
 
-  newTMVar          = \a -> STM $ oneShot $ \k -> NewTVar TMVarId Nothing (Just a) (k . TMVar)
+  newTMVar        x = STM $ oneShot $ \k -> NewTVar TMVarId Nothing (Just x) (k . TMVar)
   newEmptyTMVar     = STM $ oneShot $ \k -> NewTVar TMVarId Nothing Nothing (k . TMVar)
   takeTMVar         = MonadSTM.takeTMVarDefault
   tryTakeTMVar      = MonadSTM.tryTakeTMVarDefault

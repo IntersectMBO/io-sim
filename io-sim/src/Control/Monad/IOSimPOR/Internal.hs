@@ -856,76 +856,21 @@ schedule thread@Thread{
                $ SimPORTrace time tid tstep tlbl (EventDeschedule Yield)
                $ trace
 
-      Atomically a k -> execAtomically time tid tlbl nextVid (runSTM a) $ \case
-        StmTxCommitted x written read created
-                         tvarDynamicTraces tvarStringTraces nextVid' -> do
-          (wakeup, wokeby) <- threadsUnblockedByWrites written
-          mapM_ (\(SomeTVar tvar) -> unblockAllThreadsFromTVar tvar) written
-          vClockRead <- leastUpperBoundTVarVClocks read
-          read' <- mapM someTVarToLabelled read
-          written' <- mapM someTVarToLabelled written
-          let vClock'     = vClock `leastUpperBoundVClock` vClockRead
-              effect'     = effect
-                         <> readEffects read'
-                         <> writeEffects written'
-                         <> wakeupEffects unblocked
-                         <> waitsOnEffects threads unblocked
-              thread'     = thread { threadControl = ThreadControl (k x) ctl,
-                                     threadVClock  = vClock',
-                                     threadEffect  = effect' }
-              (unblocked,
-               simstate') = unblockThreads True vClock' wakeup simstate
-          sequence_ [ modifySTRef (tvarVClock r) (leastUpperBoundVClock vClock')
-                    | SomeTVar r <- created ++ written ]
-          written'' <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) written
-          created' <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) created
-          -- We deschedule a thread after a transaction... another may have woken up.
-          !trace <- deschedule Yield thread' simstate' { nextVid  = nextVid' }
-          return $
-            SimPORTrace time tid tstep tlbl (EventTxCommitted written'' created' (Just effect')) $
-            traceMany
-              [ (time, tid', (-1), tlbl', EventTxWakeup vids')
-              | tid' <- unblocked
-              , let tlbl' = lookupThreadLabel tid' threads
-              , let Just vids' = Set.toList <$> Map.lookup tid' wokeby ] $
-            traceMany
-              [ (time, tid, tstep, tlbl, EventLog tr)
-              | tr <- tvarDynamicTraces
-              ] $
-            traceMany
-              [ (time, tid, tstep, tlbl, EventSay str)
-              | str <- tvarStringTraces
-              ] $
-            SimPORTrace time tid tstep tlbl (EventUnblocked unblocked) $
-            SimPORTrace time tid tstep tlbl (EventDeschedule Yield) $
-              trace
+      Atomically a k ->
+        execAtomically time tid tlbl nextVid (runSTM a)
+                       (atomicallyResult thread simstate ctl k)
 
-        StmTxAborted read e -> do
-          -- schedule this thread to immediately raise the exception
-          vClockRead <- leastUpperBoundTVarVClocks read
-          read' <- mapM someTVarToLabelled read
-          let effect' = effect <> readEffects read'
-              thread' = thread { threadControl = ThreadControl (Throw e) ctl,
-                                 threadVClock  = vClock `leastUpperBoundVClock` vClockRead,
-                                 threadEffect  = effect' }
-          trace <- schedule thread' simstate
-          return $ SimPORTrace time tid tstep tlbl (EventTxAborted (Just effect'))
-                 $ trace
+      NewTVarIO mkId x k -> do
+        -- a new `TVar` has no trace function, and the transaction would only
+        -- save and then commit its value
+        tvar <- execNewTVar (mkId nextVid) Nothing x
+        atomicallyResult thread simstate ctl k
+          (StmTxCommitted tvar [] [] [SomeTVar tvar] [] [] (succ nextVid))
 
-        StmTxBlocked read -> do
-          mapM_ (\(SomeTVar tvar) -> blockThreadOnTVar tid tvar) read
-          vids <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) read
-          vClockRead <- leastUpperBoundTVarVClocks read
-          read' <- mapM someTVarToLabelled read
-          let readEffect = readEffects read'
-              effect' = effect <> readEffect
-              thread' = thread { threadVClock  = vClock `leastUpperBoundVClock` vClockRead,
-                                 threadEffect  = effect',
-                                 threadWaitsOn = effectReads readEffect }
-          !trace <- deschedule (Blocked BlockedOnSTM) thread' simstate
-          return $ SimPORTrace time tid tstep tlbl (EventTxBlocked vids (Just effect'))
-                 $ SimPORTrace time tid tstep tlbl (EventDeschedule (Blocked BlockedOnSTM))
-                 $ trace
+      ReadTVarIO tvar k -> do
+        x <- execReadTVar tvar
+        atomicallyResult thread simstate ctl k
+          (StmTxCommitted x [] [SomeTVar tvar] [] [] [] nextVid)
 
       GetThreadId k -> do
         let thread' = thread { threadControl = ThreadControl (k tid) ctl }
@@ -2118,6 +2063,93 @@ execAtomically' = go Map.empty
             let written' = Map.insert (tvarId v) (SomeTVar v) written
             go written' k
       _ -> error "execAtomically': only for special case of reads and writes"
+
+
+-- | The end of a transaction, also of the primitives which stand for one
+-- (`NewTVarIO`, `ReadTVarIO`).
+atomicallyResult :: forall s a b x.
+                    Thread s a
+                 -> SimState s a
+                 -> ControlStack s b a
+                 -> (x -> SimA s b)
+                 -> StmTxResult s x
+                 -> ST s (SimTrace a)
+atomicallyResult thread@Thread{ threadId     = tid,
+                                threadLabel  = tlbl,
+                                threadStep   = tstep,
+                                threadVClock = vClock,
+                                threadEffect = effect }
+                 simstate@SimState{ threads, curTime = time }
+                 tctl k = \case
+    StmTxCommitted x written read created
+                     tvarDynamicTraces tvarStringTraces nextVid' -> do
+      (wakeup, wokeby) <- threadsUnblockedByWrites written
+      mapM_ (\(SomeTVar tvar) -> unblockAllThreadsFromTVar tvar) written
+      vClockRead <- leastUpperBoundTVarVClocks read
+      read' <- mapM someTVarToLabelled read
+      written' <- mapM someTVarToLabelled written
+      let vClock'     = vClock `leastUpperBoundVClock` vClockRead
+          effect'     = effect
+                     <> readEffects read'
+                     <> writeEffects written'
+                     <> wakeupEffects unblocked
+                     <> waitsOnEffects threads unblocked
+          thread'     = thread { threadControl = ThreadControl (k x) tctl,
+                                 threadVClock  = vClock',
+                                 threadEffect  = effect' }
+          (unblocked,
+           simstate') = unblockThreads True vClock' wakeup simstate
+      sequence_ [ modifySTRef (tvarVClock r) (leastUpperBoundVClock vClock')
+                | SomeTVar r <- created ++ written ]
+      written'' <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) written
+      created' <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) created
+      -- We deschedule a thread after a transaction... another may have woken up.
+      !trace <- deschedule Yield thread' simstate' { nextVid  = nextVid' }
+      return $
+        SimPORTrace time tid tstep tlbl (EventTxCommitted written'' created' (Just effect')) $
+        traceMany
+          [ (time, tid', (-1), tlbl', EventTxWakeup vids')
+          | tid' <- unblocked
+          , let tlbl' = lookupThreadLabel tid' threads
+          , let Just vids' = Set.toList <$> Map.lookup tid' wokeby ] $
+        traceMany
+          [ (time, tid, tstep, tlbl, EventLog tr)
+          | tr <- tvarDynamicTraces
+          ] $
+        traceMany
+          [ (time, tid, tstep, tlbl, EventSay str)
+          | str <- tvarStringTraces
+          ] $
+        SimPORTrace time tid tstep tlbl (EventUnblocked unblocked) $
+        SimPORTrace time tid tstep tlbl (EventDeschedule Yield) $
+          trace
+
+    StmTxAborted read e -> do
+      -- schedule this thread to immediately raise the exception
+      vClockRead <- leastUpperBoundTVarVClocks read
+      read' <- mapM someTVarToLabelled read
+      let effect' = effect <> readEffects read'
+          thread' = thread { threadControl = ThreadControl (Throw e) tctl,
+                             threadVClock  = vClock `leastUpperBoundVClock` vClockRead,
+                             threadEffect  = effect' }
+      trace <- schedule thread' simstate
+      return $ SimPORTrace time tid tstep tlbl (EventTxAborted (Just effect'))
+             $ trace
+
+    StmTxBlocked read -> do
+      mapM_ (\(SomeTVar tvar) -> blockThreadOnTVar tid tvar) read
+      vids <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) read
+      vClockRead <- leastUpperBoundTVarVClocks read
+      read' <- mapM someTVarToLabelled read
+      let readEffect = readEffects read'
+          effect' = effect <> readEffect
+          thread' = thread { threadVClock  = vClock `leastUpperBoundVClock` vClockRead,
+                             threadEffect  = effect',
+                             threadWaitsOn = effectReads readEffect }
+      !trace <- deschedule (Blocked BlockedOnSTM) thread' simstate
+      return $ SimPORTrace time tid tstep tlbl (EventTxBlocked vids (Just effect'))
+             $ SimPORTrace time tid tstep tlbl (EventDeschedule (Blocked BlockedOnSTM))
+             $ trace
 
 
 execNewTVar :: TVarId -> Maybe String -> a -> ST s (TVar s a)
