@@ -390,14 +390,19 @@ schedule thread@Thread{
         MainFrame ->
           -- the main thread is done, so we're done
           -- even if other threads are still running
-          return $ SimPORTrace time tid tstep tlbl EventThreadFinished
-                 $ traceFinalRacesFound simstate
-                 $ TraceMainReturn time (Labelled tid tlbl) x
-                                        ( labelledThreads
-                                        . Map.filter (not . isThreadDone)
-                                        . programThreads
-                                        $ threads
-                                        )
+          let -- the last step of the main thread can race with earlier steps,
+              -- as the last step of any other thread does
+              races' = updateRaces thread simstate
+          in return $ SimPORTrace time tid tstep tlbl EventThreadFinished
+                    $ SimPORTrace time tid tstep tlbl (EventEffect vClock effect)
+                    $ SimPORTrace time tid tstep tlbl (EventRaces races')
+                    $ traceFinalRacesFound simstate { races = races' }
+                    $ TraceMainReturn time (Labelled tid tlbl) x
+                                           ( labelledThreads
+                                           . Map.filter (not . isThreadDone)
+                                           . programThreads
+                                           $ threads
+                                           )
 
         ForkFrame -> do
           -- this thread is done
@@ -555,10 +560,16 @@ schedule thread@Thread{
           -- have an unhandled exception at the top level of the thread.
           | isMain -> do
             let thread' = thread { threadStatus = ThreadDone }
+                -- the step which raises the exception can race with earlier
+                -- steps, e.g. with the `throwTo` which threw it
+                races'  = updateRaces thread simstate
             -- An unhandled exception in the main thread terminates the program
             return (SimPORTrace time tid tstep tlbl (EventThrow e) $
                     SimPORTrace time tid tstep tlbl (EventThreadUnhandled e) $
-                    traceFinalRacesFound simstate { threads = Map.insert tid thread' threads } $
+                    SimPORTrace time tid tstep tlbl (EventEffect vClock effect) $
+                    SimPORTrace time tid tstep tlbl (EventRaces races') $
+                    traceFinalRacesFound simstate { threads = Map.insert tid thread' threads,
+                                                    races   = races' } $
                     TraceMainException time (Labelled tid tlbl) e
                                        (labelledThreads (programThreads threads)))
 

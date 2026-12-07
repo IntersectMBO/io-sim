@@ -153,6 +153,8 @@ tests =
                                               unit_registerDelay_orElse
       , testProperty "waitEither on asyncs which finish together"
                                               unit_waitEither_tie
+      , testProperty "the main thread returns when it is thrown to"
+                                              unit_main_thrown_to
       , testProperty "threadDelay fires only if it was not interrupted"
                                               unit_threadDelay_fired_event
       , testProperty "newTimeout fires only if it was not cancelled"
@@ -1924,6 +1926,36 @@ unit_waitEither_tie =
       b <- async (threadDelay 1 >> return 'b')
       a <- async (threadDelay 1 >> return 'a')
       waitEither a b
+
+-- | The main thread forks a thread which throws to it, and returns.  If the
+-- exception comes first, the simulation fails with it, otherwise the main
+-- thread returns: IOSimPOR must explore both.  The step in which the main
+-- thread raises the unhandled exception races with the `throwTo`.
+--
+unit_main_thrown_to :: Property
+unit_main_thrown_to = once $ ioProperty $ do
+    r <- newIORef Set.empty
+    return $
+           exploreSimTrace withRacyMainThread experiment
+             (\_ trace -> ioProperty $
+                 atomicModifyIORef' r ((,True) . Set.insert (outcome (traceResult False trace))))
+      -- `.&&.` checks all the explored schedules before the outcomes
+      .&&. ioProperty (do
+             results <- readIORef r
+             return $ counterexample ("explored results: " ++ show (Set.toList results))
+                    $ results === Set.fromList ["main", "thrown"])
+  where
+    experiment :: IOSim s String
+    experiment = do
+      main <- myThreadId
+      _ <- forkIO (throwTo main (ErrorCall "thrown"))
+      return "main"
+
+    outcome :: Either Failure String -> String
+    outcome (Right a) = a
+    outcome (Left (FailureException e))
+      | Just (ErrorCall m) <- fromException e = m
+    outcome (Left f) = show f
 
 -- | A thread sleeps in `threadDelay` inside `mask_`, and another thread throws
 -- to it when the delay ends.  The trace reports that the delay fired only in
