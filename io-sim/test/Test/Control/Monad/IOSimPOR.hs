@@ -155,6 +155,8 @@ tests =
                                               unit_waitEither_tie
       , testProperty "the main thread returns when it is thrown to"
                                               unit_main_thrown_to
+      , testProperty "a throwTo races with a blocking step of its target"
+                                              unit_throwTo_blocking_step
       , testProperty "threadDelay fires only if it was not interrupted"
                                               unit_threadDelay_fired_event
       , testProperty "newTimeout fires only if it was not cancelled"
@@ -1956,6 +1958,31 @@ unit_main_thrown_to = once $ ioProperty $ do
     outcome (Left (FailureException e))
       | Just (ErrorCall m) <- fromException e = m
     outcome (Left f) = show f
+
+-- | A thread wakes up another one, which throws to it, and then installs a
+-- handler around a `threadDelay`.  If the thread blocks in the `threadDelay`
+-- first, the inner handler catches the exception, otherwise the outer one
+-- does: IOSimPOR must explore both, although the step which blocks has no
+-- effect but checking the pending async exceptions.
+--
+unit_throwTo_blocking_step :: Property
+unit_throwTo_blocking_step =
+    once $ exploreSimResults experiment $ \results ->
+      counterexample ("explored results: " ++ show (Set.toList results)) $
+      results === Set.fromList ["inner", "outer"]
+  where
+    experiment :: IOSim s String
+    experiment = do
+      v <- newEmptyTMVarIO
+      r <- newTVarIO "none"
+      _ <- forkIO $ do
+        t <- atomically (takeTMVar v)
+        throwTo t (ErrorCall "thrown")
+      _ <- forkIO $ handle (\(ErrorCall _) -> atomically (writeTVar r "outer")) $ do
+        myThreadId >>= atomically . putTMVar v
+        handle (\(ErrorCall _) -> atomically (writeTVar r "inner")) (threadDelay 10)
+      threadDelay 20
+      readTVarIO r
 
 -- | A thread sleeps in `threadDelay` inside `mask_`, and another thread throws
 -- to it when the delay ends.  The trace reports that the delay fired only in

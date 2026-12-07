@@ -2380,11 +2380,13 @@ updateRaces thread@Thread { threadId = tid }
                      | Set.null concurrent   = Nothing
                        -- cannot race with nothing
 
-                     | isBlocking            = Nothing
+                     | isBlocking
+                     , Set.null (effectChecksPending newEffect)
+                                             = Nothing
                      -- no need to defer a blocking transaction
 
                      | otherwise =
-            Just $! StepInfo { stepInfoStep       = newStep,
+            Just $! StepInfo { stepInfoStep       = newStep',
                                stepInfoControl    = control,
                                stepInfoConcurrent = concurrent,
                                stepInfoNonDep     = [],
@@ -2396,6 +2398,16 @@ updateRaces thread@Thread { threadId = tid }
 
             isBlocking :: Bool
             isBlocking = isThreadBlocked thread && onlyReadEffect newEffect
+
+            -- A blocking step which checks the pending async exceptions of its
+            -- thread is interruptible: a later `throwTo` to the thread races
+            -- with it, since if the `throwTo` comes first, the exception is
+            -- raised before the step, e.g. outside of a handler which the step
+            -- installs.  But there is still no need to defer it after a write:
+            -- its reads are dropped, so only throws race with it.
+            newStep' :: Step
+            newStep' | isBlocking = newStep { stepEffect = newEffect { effectReads = Set.empty } }
+                     | otherwise  = newStep
 
         -- Used to update each `StepInfo` in `activeRaces`.
         updateStepInfo :: StepInfo -> StepInfo
