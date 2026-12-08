@@ -1400,8 +1400,9 @@ reschedule simstate@SimState { runqueue, threads,
            ++ "  actual step: "++show (threadStep thread)++"\n"
            ++ "Thread:\n" ++ show thread ++ "\n"
     else
-    schedule thread simstate { runqueue = PSQ.delete (Down tid) runqueue
-                             , threads  = Map.delete tid threads }
+    let !simstate' = simstate { runqueue = PSQ.delete (Down tid) runqueue
+                              , threads  = Map.delete tid threads }
+    in schedule thread simstate'
 
 -- When there is no current running thread but the runqueue is non-empty then
 -- schedule the next one to run.
@@ -1409,9 +1410,10 @@ reschedule simstate@SimState{ runqueue, threads }
     | Just (Down !tid, _, _, runqueue') <- PSQ.minView runqueue =
     invariant Nothing simstate $
 
-    let thread = threads Map.! tid in
-    schedule thread simstate { runqueue = runqueue'
-                             , threads  = Map.delete tid threads }
+    let !thread    = threads Map.! tid
+        !simstate' = simstate { runqueue = runqueue'
+                              , threads  = Map.delete tid threads }
+    in schedule thread simstate'
 
 -- But when there are no runnable threads, we advance the time to the next
 -- timer event, or stop.

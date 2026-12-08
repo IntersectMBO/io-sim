@@ -823,9 +823,10 @@ dropThrowToFrom tid t =
 reschedule :: SimState s a -> ST s (SimTrace a)
 reschedule !simstate@SimState{ runqueue, threads }
   | Just (!tid, runqueue') <- Deque.uncons runqueue =
-    let thread = threads Map.! tid in
-    schedule thread simstate { runqueue = runqueue'
-                             , threads  = Map.delete tid threads }
+    let !thread    = threads Map.! tid
+        !simstate' = simstate { runqueue = runqueue'
+                              , threads  = Map.delete tid threads }
+    in schedule thread simstate'
 
 -- But when there are no runnable threads, we advance the time to the next
 -- timer event, or stop.
