@@ -2641,10 +2641,11 @@ updateRaces thread@Thread { threadId = tid }
             newStep' | isBlocking = newStep { stepEffect = newEffect { effectReads = Set.empty } }
                      | otherwise  = newStep
 
-        -- Used to update each `StepInfo` in `activeRaces`.  Whether `newStep`
-        -- happened after its step is not recorded here: the steps which did not
-        -- are found in the `stepLog` when it is retired (see `retireStepInfo`).
-        updateStepInfo :: StepInfo -> StepInfo
+        -- Used to update each `StepInfo` in `activeRaces`: `Nothing` if it does
+        -- not change.  Whether `newStep` happened after its step is not
+        -- recorded here: the steps which did not are found in the `stepLog`
+        -- when it is retired (see `retireStepInfo`).
+        updateStepInfo :: StepInfo -> Maybe StepInfo
         updateStepInfo stepInfo@StepInfo { stepInfoStep       = step,
                                            stepInfoConcurrent = concurrent,
                                            stepInfoRaces  } =
@@ -2659,9 +2660,8 @@ updateRaces thread@Thread { threadId = tid }
           if tid `Set.notMember` concurrent
             -- `lessConcurrent` is a subset of `concurrent`
             then if Set.size lessConcurrent == Set.size concurrent
-                   -- nothing changed, keep the record
-                   then stepInfo
-                   else stepInfo { stepInfoConcurrent = lessConcurrent }
+                   then Nothing
+                   else Just stepInfo { stepInfoConcurrent = lessConcurrent }
 
             -- The core of IOSimPOR.  Detect if `newStep` is racing with any
             -- previous steps and update each `StepInfo`.
@@ -2692,12 +2692,11 @@ updateRaces thread@Thread { threadId = tid }
                   && not theseStepsRace
                   && not afterRacingStep
                   && Set.null (effectForks newEffect)
-                 -- nothing changed, keep the record
-                 then stepInfo
-                 else stepInfo { stepInfoConcurrent = effectForks newEffect
-                                                      `Set.union` concurrent',
-                                 stepInfoRaces      = stepInfoRaces'
-                               }
+                 then Nothing
+                 else Just stepInfo { stepInfoConcurrent = effectForks newEffect
+                                                           `Set.union` concurrent',
+                                      stepInfoRaces      = stepInfoRaces'
+                                    }
 
     in case normalizeRaces updateStepInfo racesLogged of
          races'@Races { activeRaces = activeRaces', stepLogLength = logStart } ->
@@ -2712,31 +2711,44 @@ updateRaces thread@Thread { threadId = tid }
 -- them, otherwise they are dropped.  The order of the `activeRaces` is kept,
 -- and the retired ones are put, in order, in front of the `completeRaces`.
 --
+-- `update` gives `Nothing` for a `StepInfo` which does not change.
+--
 -- It runs once for each step, so it is done in a single pass which allocates
--- only the resulting lists.
-normalizeRaces :: (StepInfo -> StepInfo) -> Races -> Races
+-- only the resulting lists, and keeps the part of the `activeRaces` after the
+-- last `StepInfo` which changes.
+normalizeRaces :: (StepInfo -> Maybe StepInfo) -> Races -> Races
+{-# INLINE normalizeRaces #-}
 normalizeRaces update Races{ activeRaces, completeRaces, stepLog, stepLogLength } =
     case go activeRaces of
       -- no step needs the `stepLog` any more
-      races@Races { activeRaces = [] } -> races { stepLog = [], stepLogLength = 0 }
-      races                            -> races
+      ([],     complete, _) -> Races [] complete [] 0
+      (active, complete, _) -> Races active complete stepLog stepLogLength
   where
-    go :: [StepInfo] -> Races
-    go [] = Races { activeRaces = [], completeRaces, stepLog, stepLogLength }
-    go (stepInfo : stepInfos) =
-      case go stepInfos of
-        races@Races { activeRaces = active, completeRaces = complete }
-          | not (Set.null stepInfoConcurrent)
-          -> races { activeRaces = stepInfo' : active }
+    -- The new active and complete `StepInfo`s, and whether the active ones
+    -- are the given list unchanged.
+    go :: [StepInfo] -> ([StepInfo], [StepInfo], Bool)
+    go [] = ([], completeRaces, True)
+    go stepInfos@(stepInfo : stepInfos') =
+      case go stepInfos' of
+        (active, complete, unchanged) ->
+          case update stepInfo of
+            -- an active `StepInfo` has concurrent threads, so it stays active
+            Nothing ->
+              assert (not (Set.null (stepInfoConcurrent stepInfo))) $
+              if unchanged
+                then (stepInfos,          complete, True)
+                else (stepInfo  : active, complete, False)
 
-          | not (null stepInfoRaces)
-          , !stepInfo'' <- retireStepInfo stepLog stepLogLength stepInfo'
-          -> races { completeRaces = stepInfo'' : complete }
+            Just stepInfo'@StepInfo { stepInfoConcurrent, stepInfoRaces }
+              | not (Set.null stepInfoConcurrent)
+              -> (stepInfo' : active, complete, False)
 
-          | otherwise
-          -> races
-      where
-        stepInfo'@StepInfo { stepInfoConcurrent, stepInfoRaces } = update stepInfo
+              | not (null stepInfoRaces)
+              , !stepInfo'' <- retireStepInfo stepLog stepLogLength stepInfo'
+              -> (active, stepInfo'' : complete, False)
+
+              | otherwise
+              -> (active, complete, False)
 
 
 -- | Retire a step which has races into `completeRaces`: set its
@@ -2766,10 +2778,10 @@ threadTerminatesRaces tid =
   normalizeRaces
     (\s@StepInfo{ stepInfoConcurrent } ->
       let concurrent' = Set.delete tid stepInfoConcurrent in
-      -- keep the record if `tid` was not concurrent with the step
+      -- `tid` was not concurrent with the step
       if Set.size concurrent' == Set.size stepInfoConcurrent
-        then s
-        else s { stepInfoConcurrent = concurrent' })
+        then Nothing
+        else Just s { stepInfoConcurrent = concurrent' })
 
 -- We assume that steps do not race with later steps after a quiescent
 -- period. Quiescent periods end when simulated time advances, thus we
