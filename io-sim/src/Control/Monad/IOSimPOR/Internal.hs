@@ -293,20 +293,25 @@ initialState =
     epoch1970 = UTCTime (fromGregorian 1970 1 1) 0
 
 invariant :: Maybe (Thread s a) -> SimState s a -> x -> x
+{-# INLINE invariant #-}
+invariant = \thread simstate ->
+    case thread of
+      Just t  -> threadInvariants t simstate
+               . simstateInvariants simstate
+      Nothing -> simstateInvariants simstate
+  where
+    threadInvariants running simstate@SimState{runqueue,threads,clocks} =
+        assert (not (isThreadBlocked running))
+      . assert (threadId running `Map.notMember` threads)
+      . assert (not (Down (threadId running) `PSQ.member` runqueue))
+      . assert (threadClockId running `Map.member` clocks)
 
-invariant (Just running) simstate@SimState{runqueue,threads,clocks} =
-    assert (not (isThreadBlocked running))
-  . assert (threadId running `Map.notMember` threads)
-  . assert (not (Down (threadId running) `PSQ.member` runqueue))
-  . assert (threadClockId running `Map.member` clocks)
-  . invariant Nothing simstate
-
-invariant Nothing SimState{runqueue,threads,clocks} =
-    assert (PSQ.fold' (\(Down tid) _ _ a -> tid `Map.member` threads && a) True runqueue)
-  . assert (and [ (isThreadBlocked t || isThreadDone t) == not (Down (threadId t) `PSQ.member` runqueue)
-                | t <- Map.elems threads ])
-  . assert (and [ threadClockId t `Map.member` clocks
-                | t <- Map.elems threads ])
+    simstateInvariants simstate@SimState{runqueue,threads,clocks} =
+        assert (PSQ.fold' (\(Down tid) _ _ a -> tid `Map.member` threads && a) True runqueue)
+      . assert (and [ (isThreadBlocked t || isThreadDone t) == not (Down (threadId t) `PSQ.member` runqueue)
+                    | t <- Map.elems threads ])
+      . assert (and [ threadClockId t `Map.member` clocks
+                    | t <- Map.elems threads ])
 
 -- | Interpret the simulation monotonic time as a 'NominalDiffTime' since
 -- the start.
@@ -326,23 +331,12 @@ insertThread Thread { threadId } =
 schedule :: forall s a. Thread s a -> SimState s a -> ST s (SimTrace a)
 schedule thread@Thread{
            threadId      = tid,
-           threadControl = ThreadControl action ctl,
-           threadMasking = maskst,
            threadLabel   = tlbl,
-           threadStep    = tstep,
-           threadVClock  = vClock,
-           threadEffect  = effect
+           threadStep    = tstep
          }
          simstate@SimState {
-           runqueue,
-           threads,
-           timers,
-           clocks,
-           nextVid, nextTmid, nextUniq,
            curTime  = time,
-           control,
-           perStepTimeLimit,
-           racyByLabel
+           control
          }
 
   | controlTargets (tid,tstep) control =
@@ -367,8 +361,41 @@ schedule thread@Thread{
   case control of
     ControlFollow (s:_) _
       -> fmap (SimPORTrace time tid tstep tlbl (EventPerformAction (tid,tstep)))
-    _ -> id
-  $
+       $ scheduleAction thread simstate
+    _ -> scheduleAction thread simstate
+
+
+-- | Run the next action of a thread, once `schedule` checked the control.
+--
+-- NOTE: `scheduleAction` must not be inlined.  `schedule` calls it in each
+-- branch of its `ControlFollow` case, one of them under the lazy `fmap` of
+-- `ST`.  GHC copies the call into the `fmap` and makes it a join point for
+-- the other branches.  Inlined (it has only one call site), its body would be
+-- shared by the branches as a closure over all its free variables, allocated
+-- on every step.
+scheduleAction :: forall s a. Thread s a -> SimState s a -> ST s (SimTrace a)
+{-# NOINLINE scheduleAction #-}
+scheduleAction
+         thread@Thread{
+           threadId      = tid,
+           threadControl = ThreadControl action ctl,
+           threadMasking = maskst,
+           threadLabel   = tlbl,
+           threadStep    = tstep,
+           threadVClock  = vClock,
+           threadEffect  = effect
+         }
+         simstate@SimState {
+           runqueue,
+           threads,
+           timers,
+           clocks,
+           nextVid, nextTmid, nextUniq,
+           curTime  = time,
+           control,
+           perStepTimeLimit,
+           racyByLabel
+         } =
   -- The next line forces the evaluation of action, which should be unevaluated up to
   -- this point. This is where we actually *run* user code.
   case maybe Just unsafeTimeout perStepTimeLimit action of

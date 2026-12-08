@@ -164,21 +164,26 @@ initialState =
     epoch1970 = UTCTime (fromGregorian 1970 1 1) 0
 
 invariant :: Maybe (Thread s a) -> SimState s a -> x -> x
+{-# INLINE invariant #-}
+invariant = \thread simstate ->
+    case thread of
+      Just t  -> threadInvariants t simstate
+               . simstateInvariants simstate
+      Nothing -> simstateInvariants simstate
+  where
+    threadInvariants running SimState{runqueue,threads,clocks} =
+        assert (not (isThreadBlocked running))
+      . assert (threadId running `Map.notMember` threads)
+      . assert (threadId running `List.notElem` runqueue)
+      . assert (threadClockId running `Map.member` clocks)
 
-invariant (Just running) simstate@SimState{runqueue,threads,clocks} =
-   assert (not (isThreadBlocked running))
- . assert (threadId running `Map.notMember` threads)
- . assert (threadId running `List.notElem` runqueue)
- . assert (threadClockId running `Map.member` clocks)
- . invariant Nothing simstate
-
-invariant Nothing SimState{runqueue,threads,clocks} =
-   assert (all (`Map.member` threads) runqueue)
- . assert (and [ isThreadBlocked t == (threadId t `notElem` runqueue)
-               | t <- Map.elems threads ])
- . assert (toList runqueue == List.nub (toList runqueue))
- . assert (and [ threadClockId t `Map.member` clocks
-               | t <- Map.elems threads ])
+    simstateInvariants SimState{runqueue,threads,clocks} =
+        assert (all (`Map.member` threads) runqueue)
+      . assert (and [ isThreadBlocked t == (threadId t `notElem` runqueue)
+                    | t <- Map.elems threads ])
+      . assert (toList runqueue == List.nub (toList runqueue))
+      . assert (and [ threadClockId t `Map.member` clocks
+                    | t <- Map.elems threads ])
 
 -- | Interpret the simulation monotonic time as a 'NominalDiffTime' since
 -- the start.
