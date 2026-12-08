@@ -244,8 +244,13 @@ data StepInfo = StepInfo {
     stepInfoConcurrent :: !(Set IOSimThreadId),
 
     -- | Steps following this one that did not happen after it
-    -- (in reverse order).
+    -- (in reverse order).  Only set when the step is retired with races, into
+    -- `completeRaces`: while it is active, they are in `stepLog`.
     stepInfoNonDep     :: ![Step],
+
+    -- | The `stepLogLength` after this step: the steps following it are the
+    -- first @stepLogLength - stepInfoLogStart@ steps of `stepLog`.
+    stepInfoLogStart   :: !Int,
 
     -- | Later steps that race with `stepInfoStep`.
     stepInfoRaces      :: ![Step]
@@ -266,9 +271,17 @@ data Races = Races {
     activeRaces   :: ![StepInfo],
 
     -- | These steps cannot be concurrent with future steps.
-    completeRaces :: ![StepInfo]
+    completeRaces :: ![StepInfo],
+
+    -- | The steps since the oldest of the `activeRaces` (in reverse order):
+    -- shared by all of them, rather than each keeping the steps which did not
+    -- happen after it.  It is empty when there are no `activeRaces`.
+    stepLog       :: ![Step],
+
+    -- | The length of `stepLog`.
+    stepLogLength :: !Int
   }
   deriving Show
 
 noRaces :: Races
-noRaces = Races [] []
+noRaces = Races [] [] [] 0

@@ -2584,9 +2584,16 @@ stepThread thread@Thread { threadId     = tid,
 -- with it.
 updateRaces :: Thread s a -> SimState s a -> Races
 updateRaces thread@Thread { threadId = tid }
-            SimState{ control, threads, races } =
+            SimState{ control, threads,
+                      races = races@Races { activeRaces, stepLog, stepLogLength } } =
     let
         newStep@Step{ stepEffect = newEffect } = currentStep thread
+
+        -- The new step follows all the `activeRaces`.
+        racesLogged
+          | null activeRaces = races
+          | otherwise        = races { stepLog       = newStep : stepLog,
+                                       stepLogLength = stepLogLength + 1 }
 
         concurrent0 =
           Map.keysSet (Map.filter (\t -> not (isThreadDone t)
@@ -2594,9 +2601,11 @@ updateRaces thread@Thread { threadId = tid }
                                          effectForks newEffect
                                   ) threads)
 
-        -- A new step to add to the `activeRaces` list.
-        newStepInfo :: Maybe StepInfo
-        !newStepInfo | isNotRacyThreadId tid = Nothing
+        -- A new step to add to the `activeRaces` list, given the
+        -- `stepLogLength` after it.
+        newStepInfo :: Int -> Maybe StepInfo
+        newStepInfo logStart
+                     | isNotRacyThreadId tid = Nothing
                        -- non-racy threads do not race
 
                      | Set.null concurrent   = Nothing
@@ -2612,6 +2621,7 @@ updateRaces thread@Thread { threadId = tid }
                                stepInfoControl    = control,
                                stepInfoConcurrent = concurrent,
                                stepInfoNonDep     = [],
+                               stepInfoLogStart   = logStart,
                                stepInfoRaces      = []
                              }
           where
@@ -2631,11 +2641,12 @@ updateRaces thread@Thread { threadId = tid }
             newStep' | isBlocking = newStep { stepEffect = newEffect { effectReads = Set.empty } }
                      | otherwise  = newStep
 
-        -- Used to update each `StepInfo` in `activeRaces`.
+        -- Used to update each `StepInfo` in `activeRaces`.  Whether `newStep`
+        -- happened after its step is not recorded here: the steps which did not
+        -- are found in the `stepLog` when it is retired (see `retireStepInfo`).
         updateStepInfo :: StepInfo -> StepInfo
         updateStepInfo stepInfo@StepInfo { stepInfoStep       = step,
                                            stepInfoConcurrent = concurrent,
-                                           stepInfoNonDep,
                                            stepInfoRaces  } =
           -- if this step depends on the previous step, or is not concurrent,
           -- then any threads that it wakes up become non-concurrent also.
@@ -2643,23 +2654,14 @@ updateRaces thread@Thread { threadId = tid }
 
               -- `step` happened before `newStep` (`newStep` happened after
               -- `step`)
-              happensBefore   = step `happensBeforeStep` newStep
-
-              !stepInfoNonDep'
-                -- `newStep` happened after `step`
-                | happensBefore =           stepInfoNonDep
-                -- `newStep` did not happen after `step`
-                | otherwise     = newStep : stepInfoNonDep in
+              happensBefore   = step `happensBeforeStep` newStep in
 
           if tid `Set.notMember` concurrent
-            then if happensBefore
-                    -- `lessConcurrent` is a subset of `concurrent`
-                    && Set.size lessConcurrent == Set.size concurrent
+            -- `lessConcurrent` is a subset of `concurrent`
+            then if Set.size lessConcurrent == Set.size concurrent
                    -- nothing changed, keep the record
                    then stepInfo
-                   else stepInfo { stepInfoConcurrent = lessConcurrent
-                                 , stepInfoNonDep     = stepInfoNonDep'
-                                 }
+                   else stepInfo { stepInfoConcurrent = lessConcurrent }
 
             -- The core of IOSimPOR.  Detect if `newStep` is racing with any
             -- previous steps and update each `StepInfo`.
@@ -2686,15 +2688,20 @@ updateRaces thread@Thread { threadId = tid }
                                    = newStep : stepInfoRaces
                        | otherwise =           stepInfoRaces
 
-            in stepInfo { stepInfoConcurrent = effectForks newEffect
-                                               `Set.union` concurrent',
-                          stepInfoNonDep     = stepInfoNonDep',
-                          stepInfoRaces      = stepInfoRaces'
-                        }
+            in if    not happensBefore
+                  && not theseStepsRace
+                  && not afterRacingStep
+                  && Set.null (effectForks newEffect)
+                 -- nothing changed, keep the record
+                 then stepInfo
+                 else stepInfo { stepInfoConcurrent = effectForks newEffect
+                                                      `Set.union` concurrent',
+                                 stepInfoRaces      = stepInfoRaces'
+                               }
 
-    in case normalizeRaces updateStepInfo races of
-         races'@Races { activeRaces = activeRaces' } ->
-           case newStepInfo of
+    in case normalizeRaces updateStepInfo racesLogged of
+         races'@Races { activeRaces = activeRaces', stepLogLength = logStart } ->
+           case newStepInfo logStart of
              Nothing -> races'
              -- `si` is concurrent with some threads, so it is active
              Just si -> races' { activeRaces = si : activeRaces' }
@@ -2708,10 +2715,14 @@ updateRaces thread@Thread { threadId = tid }
 -- It runs once for each step, so it is done in a single pass which allocates
 -- only the resulting lists.
 normalizeRaces :: (StepInfo -> StepInfo) -> Races -> Races
-normalizeRaces update Races{ activeRaces, completeRaces } = go activeRaces
+normalizeRaces update Races{ activeRaces, completeRaces, stepLog, stepLogLength } =
+    case go activeRaces of
+      -- no step needs the `stepLog` any more
+      races@Races { activeRaces = [] } -> races { stepLog = [], stepLogLength = 0 }
+      races                            -> races
   where
     go :: [StepInfo] -> Races
-    go [] = Races { activeRaces = [], completeRaces }
+    go [] = Races { activeRaces = [], completeRaces, stepLog, stepLogLength }
     go (stepInfo : stepInfos) =
       case go stepInfos of
         races@Races { activeRaces = active, completeRaces = complete }
@@ -2719,12 +2730,33 @@ normalizeRaces update Races{ activeRaces, completeRaces } = go activeRaces
           -> races { activeRaces = stepInfo' : active }
 
           | not (null stepInfoRaces)
-          -> races { completeRaces = stepInfo' : complete }
+          , !stepInfo'' <- retireStepInfo stepLog stepLogLength stepInfo'
+          -> races { completeRaces = stepInfo'' : complete }
 
           | otherwise
           -> races
       where
         stepInfo'@StepInfo { stepInfoConcurrent, stepInfoRaces } = update stepInfo
+
+
+-- | Retire a step which has races into `completeRaces`: set its
+-- `stepInfoNonDep`, the steps of the `stepLog` which follow it and did not
+-- happen after it.  Every such retirement must go through this function.
+--
+-- It forces the whole list, so that it does not keep the `stepLog` alive.
+retireStepInfo :: [Step] -> Int -> StepInfo -> StepInfo
+retireStepInfo stepLog stepLogLength
+               stepInfo@StepInfo { stepInfoStep = step, stepInfoLogStart } =
+    stepInfo { stepInfoNonDep = nonDep (stepLogLength - stepInfoLogStart) stepLog }
+  where
+    nonDep :: Int -> [Step] -> [Step]
+    nonDep 0 _ = []
+    nonDep n (step' : steps)
+      | step `happensBeforeStep` step'
+      = nonDep (n - 1) steps
+      | otherwise
+      = let !steps' = nonDep (n - 1) steps in step' : steps'
+    nonDep _ [] = error "retireStepInfo: the step log is too short"
 
 
 -- When a thread terminates, we remove it from the concurrent thread
@@ -2745,12 +2777,15 @@ threadTerminatesRaces tid =
 -- triggers.
 
 quiescentRaces :: Races -> Races
-quiescentRaces Races{ activeRaces, completeRaces } =
+quiescentRaces Races{ activeRaces, completeRaces, stepLog, stepLogLength } =
   Races{ activeRaces = [],
-         completeRaces = [ s{stepInfoConcurrent = Set.empty}
+         completeRaces = [ retireStepInfo stepLog stepLogLength
+                                          s{stepInfoConcurrent = Set.empty}
                          | s <- activeRaces
                          , not (null (stepInfoRaces s))
-                         ] ++ completeRaces }
+                         ] ++ completeRaces,
+         stepLog       = [],
+         stepLogLength = 0 }
 
 
 --
