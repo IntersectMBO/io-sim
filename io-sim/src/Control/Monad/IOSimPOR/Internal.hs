@@ -2583,11 +2583,18 @@ stepThread thread@Thread { threadId     = tid,
 -- the "complete" category, but only if there are some steps racing
 -- with it.
 updateRaces :: Thread s a -> SimState s a -> Races
+updateRaces Thread { threadId = tid }
+            SimState{ races = races@Races { activeRaces = [] } }
+  | isNotRacyThreadId tid
+  -- There is nothing to update, and a step of a non-racy thread does not race,
+  -- so its vector clock is not forced (see `refreshVClock`).
+  = races
+
 updateRaces thread@Thread { threadId = tid }
             SimState{ control, threads,
                       races = races@Races { activeRaces, stepLog, stepLogLength } } =
     let
-        newStep@Step{ stepEffect = newEffect } = currentStep thread
+        !newStep@Step{ stepEffect = newEffect } = currentStep thread
 
         -- The new step follows all the `activeRaces`.
         racesLogged
