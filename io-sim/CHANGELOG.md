@@ -8,6 +8,9 @@
   a `timeout` action finishes after the timeout fired (#269).  Replaying
   a `ScheduleControl` recorded with an earlier version might fail with
   "Thread step out of sync", or might not reproduce the same schedule.
+* `IOSimThreadId` has two new constructors, `TimerThreadId` and
+  `RacyTimerThreadId`: the ids of the threads which `IOSimPOR` runs to fire
+  `registerDelay`, `newTimeout` and `threadDelay` timers.
 
 ### Non-breaking changes
 
@@ -47,16 +50,60 @@
   its target, e.g. by writing a `TVar` the target is blocked on.  This can
   multiply the number of explored schedules, e.g. when timeouts fire while
   their actions wait in STM transactions which other threads wake up.
-  * Added `explorationRacyByLabel` with two combinators
-    - `withRacyMainThread` - make all threads part of schedule exploration
-    - `withRacyByLabel` - select which threads are part of schedule exploration
-      based on thread labels.  For it one must use one of `forkLabelledIO`,
-      `asyncLabelled`, `withAsyncLabelled` or similar functions from `MonadFork`
-      and `MonadAsync` type classes.
-    - `controlSimTrace` now takes the `racyByLabel` callback, when replaying
-      a `ScheduleControl` you must use the same `racyByLabel`.
+* Added `explorationRacyByLabel` with two combinators
+  - `withRacyMainThread` - make all threads part of schedule exploration
+  - `withRacyByLabel` - select which threads are part of schedule exploration
+    based on thread labels.  For it one must use one of `forkLabelledIO`,
+    `asyncLabelled`, `withAsyncLabelled` or similar functions from `MonadFork`
+    and `MonadAsync` type classes.
+  - `controlSimTrace` now takes the `racyByLabel` callback, when replaying
+    a `ScheduleControl` you must use the same `racyByLabel`.
 * Added regression tests for `registerDelayCancellable` that check timer cleanup
   when a delay is cancelled or the worker handling a long delay is killed.
+* `IOSimPOR` explores the race between interrupting a thread blocked in
+  `throwTo`, which cancels its `throwTo`, and the target checking its pending
+  async exceptions, when it unmasks, blocks while interruptible, or
+  terminates: if the target is first, the exception is raised (or the thrower
+  is woken up, if the target terminates).  Before, if the interrupt ran first,
+  the other order was never explored.
+* `IOSimPOR` explores the race between a `throwTo` and every step of its
+  target, except a step which the `throwTo` woke up.  In programs which throw
+  a lot, this explores more schedules.  Before, a `throwTo` raced only with
+  steps which had an effect, and one of the two orders was never explored
+  when a step without effects changed what the exception
+  did: when the step entered `mask_`, installed or left a handler, or
+  terminated the thread; when it unmasked, or terminated while masked, since
+  a `throwTo` which would block raises a pending exception of the thrower
+  instead; or when the
+  `throwTo` ran first and the step raised the exception, only unwinding to
+  a handler.  In particular, when the action of a `timeout`
+  finished when the timeout fired, only the timeout was explored.
+* `IOSimPOR`: a `registerDelay` or `newTimeout` timer writes its `TVar` in
+  a thread of its own, which is racy if the thread which created the timer
+  is.  So IOSimPOR explores both orders of the timer firing and, for
+  example, a thread reading the `TVar` when its own `threadDelay` ends at
+  the same time.  Previously, all timer writes at a deadline were visible
+  before any `traceTVarIO` callback ran.  Under `ControlDefault`, timer
+  workers run before application threads waking at the same deadline.  Each
+  timer now commits separately, so callbacks can run in a different order
+  and observe another timer's `TVar` before it is updated.  The thread which
+  fires the `n`-th such timer created by the thread with id `is` has id
+  `TimerThreadId is n` (`RacyTimerThreadId is n` when racy), the same in
+  every schedule.  Traces show it as `Timer [is]#n` (`Timer {is}#n`), with
+  label "timer" or "register delay timer".
+* `IOSimPOR`: when a `threadDelay` ends, a thread of its own wakes up the
+  sleeping thread, and it is racy if the sleeping thread is.  So IOSimPOR
+  explores both orders of the wake-up and, for example, a `throwTo` to the
+  sleeping thread at the same time: if the `throwTo` comes first, the
+  exception interrupts `threadDelay`, which is interruptible even when the
+  thread is masked.  Before, the thread was woken up when the time advanced,
+  before any thread ran.  This explores more schedules, e.g. when a `timeout`
+  fires as its action's `threadDelay` ends.  Under `ControlDefault`, wake-up
+  threads run before application threads at that deadline.  The threads which
+  wake up the thread with id `is` all have id `TimerThreadId is 0`
+  (`RacyTimerThreadId is 0` when racy), and each one runs one step, numbered
+  by the step of `is` which called `threadDelay`.  Traces show them as
+  `Timer [is]#0` (`Timer {is}#0`), with label "thread delay timer".
 
 ## 1.11.0.0
 
