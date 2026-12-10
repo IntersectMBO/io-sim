@@ -164,21 +164,26 @@ initialState =
     epoch1970 = UTCTime (fromGregorian 1970 1 1) 0
 
 invariant :: Maybe (Thread s a) -> SimState s a -> x -> x
+{-# INLINE invariant #-}
+invariant = \thread simstate ->
+    case thread of
+      Just t  -> threadInvariants t simstate
+               . simstateInvariants simstate
+      Nothing -> simstateInvariants simstate
+  where
+    threadInvariants running SimState{runqueue,threads,clocks} =
+        assert (not (isThreadBlocked running))
+      . assert (threadId running `Map.notMember` threads)
+      . assert (threadId running `List.notElem` runqueue)
+      . assert (threadClockId running `Map.member` clocks)
 
-invariant (Just running) simstate@SimState{runqueue,threads,clocks} =
-   assert (not (isThreadBlocked running))
- . assert (threadId running `Map.notMember` threads)
- . assert (threadId running `List.notElem` runqueue)
- . assert (threadClockId running `Map.member` clocks)
- . invariant Nothing simstate
-
-invariant Nothing SimState{runqueue,threads,clocks} =
-   assert (all (`Map.member` threads) runqueue)
- . assert (and [ isThreadBlocked t == (threadId t `notElem` runqueue)
-               | t <- Map.elems threads ])
- . assert (toList runqueue == List.nub (toList runqueue))
- . assert (and [ threadClockId t `Map.member` clocks
-               | t <- Map.elems threads ])
+    simstateInvariants SimState{runqueue,threads,clocks} =
+        assert (all (`Map.member` threads) runqueue)
+      . assert (and [ isThreadBlocked t == (threadId t `notElem` runqueue)
+                    | t <- Map.elems threads ])
+      . assert (toList runqueue == List.nub (toList runqueue))
+      . assert (and [ threadClockId t `Map.member` clocks
+                    | t <- Map.elems threads ])
 
 -- | Interpret the simulation monotonic time as a 'NominalDiffTime' since
 -- the start.
@@ -538,54 +543,20 @@ schedule !thread@Thread{
       return (SimTrace time tid tlbl (EventThreadForked tid') trace)
 
     Atomically a k ->
-      execAtomically time tid tlbl nextVid (runSTM a) $ \case
-        StmTxCommitted x written _read created
-                         tvarDynamicTraces tvarStringTraces nextVid' -> do
-          (!wakeup, wokeby) <- threadsUnblockedByWrites written
-          !_ <- mapM_ (\(SomeTVar tvar) -> unblockAllThreadsFromTVar tvar) written
-          let thread'     = thread { threadControl = ThreadControl (k x) ctl }
-              (unblocked,
-               simstate') = unblockThreads True wakeup simstate
-          written' <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) written
-          created' <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) created
-              -- We don't interrupt runnable threads to provide fairness
-              -- anywhere else. We do it here by putting the tx that committed
-              -- a transaction to the back of the runqueue, behind all other
-              -- runnable threads, and behind the unblocked threads.
-              -- For testing, we should have a more sophisticated policy to show
-              -- that algorithms are not sensitive to the exact policy, so long
-              -- as it is a fair policy (all runnable threads eventually run).
-          !trace <- deschedule Yield thread' simstate' { nextVid  = nextVid' }
-          return $ SimTrace time tid tlbl (EventTxCommitted
-                                             written' created' Nothing)
-                 $ traceMany
-                     [ (time, tid', tlbl', EventTxWakeup vids')
-                     | tid' <- unblocked
-                     , let tlbl' = lookupThreadLabel tid' threads
-                     , let Just vids' = Set.toList <$> Map.lookup tid' wokeby ]
-                 $ traceMany
-                     [ (time, tid, tlbl, EventLog tr)
-                     | tr <- tvarDynamicTraces ]
-                 $ traceMany
-                     [ (time, tid, tlbl, EventSay str)
-                     | str <- tvarStringTraces ]
-                 $ SimTrace time tid tlbl (EventUnblocked unblocked)
-                 $ SimTrace time tid tlbl (EventDeschedule Yield)
-                 $ trace
+      execAtomically time tid tlbl nextVid (runSTM a)
+                     (atomicallyResult thread simstate ctl k)
 
-        StmTxAborted _read e -> do
-          -- schedule this thread to immediately raise the exception
-          let thread' = thread { threadControl = ThreadControl (Throw e) ctl }
-          !trace <- schedule thread' simstate
-          return $ SimTrace time tid tlbl (EventTxAborted Nothing) trace
+    NewTVarIO mkId x k -> do
+      -- a new `TVar` has no trace function, and the transaction would only
+      -- save and then commit its value
+      tvar <- execNewTVar (mkId nextVid) Nothing x
+      atomicallyResult thread simstate ctl k
+        (StmTxCommitted tvar [] [] [SomeTVar tvar] [] [] (succ nextVid))
 
-        StmTxBlocked read -> do
-          !_ <- mapM_ (\(SomeTVar tvar) -> blockThreadOnTVar tid tvar) read
-          vids <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) read
-          !trace <- deschedule (Blocked BlockedOnSTM) thread simstate
-          return $ SimTrace time tid tlbl (EventTxBlocked vids Nothing)
-                 $ SimTrace time tid tlbl (EventDeschedule (Blocked BlockedOnSTM))
-                 $ trace
+    ReadTVarIO tvar k -> do
+      x <- execReadTVar tvar
+      atomicallyResult thread simstate ctl k
+        (StmTxCommitted x [] [SomeTVar tvar] [] [] [] nextVid)
 
     GetThreadId k -> do
       let thread' = thread { threadControl = ThreadControl (k tid) ctl }
@@ -852,9 +823,10 @@ dropThrowToFrom tid t =
 reschedule :: SimState s a -> ST s (SimTrace a)
 reschedule !simstate@SimState{ runqueue, threads }
   | Just (!tid, runqueue') <- Deque.uncons runqueue =
-    let thread = threads Map.! tid in
-    schedule thread simstate { runqueue = runqueue'
-                             , threads  = Map.delete tid threads }
+    let !thread    = threads Map.! tid
+        !simstate' = simstate { runqueue = runqueue'
+                              , threads  = Map.delete tid threads }
+    in schedule thread simstate'
 
 -- But when there are no runnable threads, we advance the time to the next
 -- timer event, or stop.
@@ -1392,6 +1364,67 @@ execAtomically' = go Map.empty
             let written' = Map.insert (tvarId v) (SomeTVar v) written
             go written' k
       _ -> error "execAtomically': only for special case of reads and writes"
+
+
+-- | The end of a transaction, also of the primitives which stand for one
+-- (`NewTVarIO`, `ReadTVarIO`).
+atomicallyResult :: forall s a b x.
+                    Thread s a
+                 -> SimState s a
+                 -> ControlStack s b a
+                 -> (x -> SimA s b)
+                 -> StmTxResult s x
+                 -> ST s (SimTrace a)
+atomicallyResult !thread@Thread{ threadId = tid, threadLabel = tlbl }
+                 !simstate@SimState{ threads, curTime = time }
+                 tctl k = \case
+    StmTxCommitted x written _read created
+                     tvarDynamicTraces tvarStringTraces nextVid' -> do
+      (!wakeup, wokeby) <- threadsUnblockedByWrites written
+      !_ <- mapM_ (\(SomeTVar tvar) -> unblockAllThreadsFromTVar tvar) written
+      let thread'     = thread { threadControl = ThreadControl (k x) tctl }
+          (unblocked,
+           simstate') = unblockThreads True wakeup simstate
+      written' <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) written
+      created' <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) created
+          -- We don't interrupt runnable threads to provide fairness
+          -- anywhere else. We do it here by putting the tx that committed
+          -- a transaction to the back of the runqueue, behind all other
+          -- runnable threads, and behind the unblocked threads.
+          -- For testing, we should have a more sophisticated policy to show
+          -- that algorithms are not sensitive to the exact policy, so long
+          -- as it is a fair policy (all runnable threads eventually run).
+      !trace <- deschedule Yield thread' simstate' { nextVid  = nextVid' }
+      return $ SimTrace time tid tlbl (EventTxCommitted
+                                         written' created' Nothing)
+             $ traceMany
+                 [ (time, tid', tlbl', EventTxWakeup vids')
+                 | tid' <- unblocked
+                 , let tlbl' = lookupThreadLabel tid' threads
+                 , let Just vids' = Set.toList <$> Map.lookup tid' wokeby ]
+             $ traceMany
+                 [ (time, tid, tlbl, EventLog tr)
+                 | tr <- tvarDynamicTraces ]
+             $ traceMany
+                 [ (time, tid, tlbl, EventSay str)
+                 | str <- tvarStringTraces ]
+             $ SimTrace time tid tlbl (EventUnblocked unblocked)
+             $ SimTrace time tid tlbl (EventDeschedule Yield)
+             $ trace
+
+    StmTxAborted _read e -> do
+      -- schedule this thread to immediately raise the exception
+      let thread' = thread { threadControl = ThreadControl (Throw e) tctl }
+      !trace <- schedule thread' simstate
+      return $ SimTrace time tid tlbl (EventTxAborted Nothing) trace
+
+    StmTxBlocked read -> do
+      !_ <- mapM_ (\(SomeTVar tvar) -> blockThreadOnTVar tid tvar) read
+      vids <- traverse (\(SomeTVar tvar) -> labelledTVarId tvar) read
+      !trace <- deschedule (Blocked BlockedOnSTM) thread simstate
+      return $ SimTrace time tid tlbl (EventTxBlocked vids Nothing)
+             $ SimTrace time tid tlbl (EventDeschedule (Blocked BlockedOnSTM))
+             $ trace
 
 
 execNewTVar :: TVarId -> Maybe String -> a -> ST s (TVar s a)

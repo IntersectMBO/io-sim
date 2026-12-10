@@ -11,6 +11,13 @@
 * `IOSimThreadId` has two new constructors, `TimerThreadId` and
   `RacyTimerThreadId`: the ids of the threads which `IOSimPOR` runs to fire
   `registerDelay`, `newTimeout` and `threadDelay` timers.
+* `IOSimThreadId` is a newtype over a packed encoding, and its four
+  constructors, `RacyThreadId`, `ThreadId`, `RacyTimerThreadId` and
+  `TimerThreadId`, are bidirectional pattern synonyms with a `COMPLETE`
+  pragma.  Code which builds or matches thread ids compiles as before; its
+  `Eq`, `Ord` and `Show` agree with the derived ones of the old data type, but
+  its `Generic` representation and its hashes are different.  Path elements
+  and timer numbers must be in `[-(2^31 - 1), 2^31 - 1]`.
 
 ### Non-breaking changes
 

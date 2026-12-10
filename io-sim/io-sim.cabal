@@ -55,6 +55,7 @@ library
                        Control.Monad.IOSim.Internal,
                        Control.Monad.IOSim.InternalTypes,
                        Control.Monad.IOSim.STM,
+                       Control.Monad.IOSim.TraceEnd,
                        Control.Monad.IOSimPOR.Internal,
                        Control.Monad.IOSimPOR.Types,
                        Control.Monad.IOSimPOR.QuickCheckUtils,
@@ -68,6 +69,8 @@ library
                        io-classes:{io-classes,strict-stm,si-timers}
                                         ^>=1.11,
                        exceptions        >=0.10,
+                       binary,
+                       bytestring,
                        containers,
                        deepseq,
                        hashable,
