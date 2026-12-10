@@ -139,14 +139,46 @@ isNotRacyThreadId :: IOSimThreadId -> Bool
 isNotRacyThreadId = not . isRacyThreadId
 
 bottomVClock :: VectorClock
-bottomVClock = VectorClock Map.empty
+bottomVClock = VectorClock 0 Map.empty
 
 insertVClock :: IOSimThreadId -> Int -> VectorClock -> VectorClock
-insertVClock tid !step (VectorClock m) = VectorClock (Map.insert tid step m)
+insertVClock tid !step (VectorClock e m) = VectorClock e (Map.insert tid step m)
 
+-- | A clock of an earlier window is dropped.
 leastUpperBoundVClock :: VectorClock -> VectorClock -> VectorClock
-leastUpperBoundVClock (VectorClock m) (VectorClock m') =
-    VectorClock (Map.unionWith max m m')
+leastUpperBoundVClock a@(VectorClock e m) b@(VectorClock e' m') =
+    case compare e e' of
+      LT -> b
+      GT -> a
+      EQ -> VectorClock e (Map.unionWith max m m')
+
+-- | Move the clock of a thread which `reschedule` picks to run to the current
+-- window, with the thread's own entry for its step.  A clock of an earlier
+-- window keeps only that entry.
+--
+-- The own entry has to be put back even if the clock is of the current
+-- window: another thread can join its clock into the clock of this thread
+-- before it runs (e.g. when it wakes it up), which drops a clock of an earlier
+-- window together with the thread's own entry.
+--
+-- Every clock which a step of the current window writes is joined with the
+-- running thread's clock, so it is of the current window too.
+--
+-- A thread which goes on running without `reschedule` keeps the own entry
+-- `stepThread` gives it, and the window cannot change meanwhile.
+refreshVClock :: Int -> Thread s a -> Thread s a
+refreshVClock epoch thread@Thread { threadId     = tid,
+                                    threadStep   = step,
+                                    threadVClock = vClock } =
+    -- `threadVClock` is lazy field, so the refresh is lazy; this is important,
+    -- since otherwise we would build the clock of every thread even when races
+    -- are not explored.
+    thread { threadVClock = refresh vClock }
+  where
+    refresh :: VectorClock -> VectorClock
+    refresh (VectorClock e m)
+      | e < epoch = VectorClock epoch (Map.singleton tid step)
+      | otherwise = VectorClock e     (Map.insert tid step m)
 
 -- hbfVClock :: VectorClock -> VectorClock -> Bool
 -- hbfVClock (VectorClock m) (VectorClock m') = Map.isSubmapOfBy (<=) m m'
@@ -262,13 +294,30 @@ data SimState s a = SimState {
        -- | previous steps (which we may race with).
        -- Note this is *lazy*, so that we don't compute races we will not reverse.
        races            :: Races,
+       -- | the race window: bumped whenever `races` is reset, see
+       -- `VectorClock` and `startRaceWindow`.
+       clockEpoch       :: !Int,
+       -- | The vector clocks of the threads which finished before the current
+       -- window, which are no longer in `threads`, as `throwTo`s to them in
+       -- the current window left them.  A `throwTo` to a finished thread
+       -- joins its clock, as to any other thread, so a later `throwTo` to it
+       -- happens after the earlier one.
+       finishedVClocks  :: !(Map IOSimThreadId VectorClock),
+       -- | The threads which finished in the current window: they are still
+       -- in `threads`, for their vector clocks, until `startRaceWindow` drops
+       -- them.  Kept so that it need not scan all of `threads`.
+       finishedThreads  :: ![IOSimThreadId],
        -- | control the schedule followed, and initial value
        control          :: !ScheduleControl,
        control0         :: !ScheduleControl,
        -- | limit on the computation time allowed per scheduling step, for
        -- catching infinite loops etc
        perStepTimeLimit :: Maybe Int,
-       racyByLabel      :: Maybe ThreadLabel -> Bool
+       racyByLabel      :: Maybe ThreadLabel -> Bool,
+       -- | put debugging information in the trace: the races after each
+       -- step (`EventRaces`) and the vector clocks of the steps
+       -- (`EventEffect`), see `stepEvents`
+       traceDebug       :: !Bool
 
      }
 
@@ -284,13 +333,69 @@ initialState =
       nextTmid = TimeoutId 0,
       nextUniq = MkUnique 0,
       races    = noRaces,
+      clockEpoch = 0,
+      finishedVClocks = Map.empty,
+      finishedThreads = [],
       control  = ControlDefault,
       control0 = ControlDefault,
       perStepTimeLimit = Nothing,
-      racyByLabel = const False
+      racyByLabel = const False,
+      traceDebug = False
     }
   where
     epoch1970 = UTCTime (fromGregorian 1970 1 1) 0
+
+-- | The events which follow a step: its `EventEffect`, and its `EventRaces`
+-- when debugging.
+data StepEvents = StepEffect      !SimEvent
+                | StepEffectRaces !SimEvent !SimEvent
+
+-- | The events which follow a step.  Only when debugging
+-- (`explorationDebugLevel` 2 or more) the `EventEffect` holds the vector clock
+-- of the step, and the `EventRaces` the races after it: a trace which keeps
+-- the events, e.g. in a test, would otherwise keep a vector clock and the
+-- whole `Races` for every step.
+--
+-- Bind the result strictly (@let !evs = stepEvents ...@) before the trace
+-- which follows the step is built, and add the events with `traceStepEvents`.
+-- The closure which builds that trace then keeps only the events, not
+-- everything which is needed to build them, and no thunks are allocated for
+-- the events which are not used.
+stepEvents :: SimState s a
+           -> SI.Time
+           -> IOSimThreadId
+           -> Int
+           -> Maybe ThreadLabel
+           -> VectorClock
+           -> Effect
+           -> Races
+           -> StepEvents
+stepEvents simstate@SimState { traceDebug } time tid tstep tlbl vClock eff races
+  | traceDebug = StepEffectRaces (effectEvent simstate time tid tstep tlbl vClock eff)
+                                 (SimPOREvent time tid tstep tlbl (EventRaces races))
+  | otherwise  = StepEffect      (effectEvent simstate time tid tstep tlbl vClock eff)
+
+-- | The `EventEffect` of a step, with its vector clock only when debugging,
+-- see `stepEvents`.
+--
+-- The guards must not go inside of the `EventEffect`: its fields are lazy, so
+-- the event would hold a thunk which keeps the vector clock.
+effectEvent :: SimState s a
+            -> SI.Time
+            -> IOSimThreadId
+            -> Int
+            -> Maybe ThreadLabel
+            -> VectorClock
+            -> Effect
+            -> SimEvent
+effectEvent SimState { traceDebug } time tid tstep tlbl vClock eff
+  | traceDebug = SimPOREvent time tid tstep tlbl (EventEffect (Just vClock) eff)
+  | otherwise  = SimPOREvent time tid tstep tlbl (EventEffect Nothing eff)
+
+traceStepEvents :: StepEvents -> SimTrace b -> SimTrace b
+traceStepEvents (StepEffect eff)            trace = Trace.Cons eff trace
+traceStepEvents (StepEffectRaces eff races) trace = Trace.Cons eff
+                                                  $ Trace.Cons races trace
 
 invariant :: Maybe (Thread s a) -> SimState s a -> x -> x
 {-# INLINE invariant #-}
@@ -306,8 +411,10 @@ invariant = \thread simstate ->
       . assert (not (Down (threadId running) `PSQ.member` runqueue))
       . assert (threadClockId running `Map.member` clocks)
 
-    simstateInvariants simstate@SimState{runqueue,threads,clocks} =
+    simstateInvariants simstate@SimState{runqueue,threads,clocks,finishedThreads} =
         assert (PSQ.fold' (\(Down tid) _ _ a -> tid `Map.member` threads && a) True runqueue)
+      . assert (Map.keysSet (Map.filter isThreadDone threads)
+                == Set.fromList finishedThreads)
       . assert (and [ (isThreadBlocked t || isThreadDone t) == not (Down (threadId t) `PSQ.member` runqueue)
                     | t <- Map.elems threads ])
       . assert (and [ threadClockId t `Map.member` clocks
@@ -391,6 +498,7 @@ scheduleAction
            timers,
            clocks,
            nextVid, nextTmid, nextUniq,
+           finishedVClocks,
            curTime  = time,
            control,
            perStepTimeLimit,
@@ -409,9 +517,9 @@ scheduleAction
           let -- the last step of the main thread can race with earlier steps,
               -- as the last step of any other thread does
               races' = updateRaces thread simstate
+              !evs   = stepEvents simstate time tid tstep tlbl vClock effect races'
           in return $ SimPORTrace time tid tstep tlbl EventThreadFinished
-                    $ SimPORTrace time tid tstep tlbl (EventEffect vClock effect)
-                    $ SimPORTrace time tid tstep tlbl (EventRaces races')
+                    $ traceStepEvents evs
                     $ traceFinalRacesFound simstate { races = races' }
                     $ TraceMainReturn time (Labelled tid tlbl) x
                                            ( labelledThreads
@@ -559,6 +667,8 @@ scheduleAction
               (thread', eff)  = stepThread thread1
               control'        = advanceControl (threadStepId thread0') control
               races'          = updateRaces thread0' simstate
+              !evs            = stepEvents simstate time tid tstep tlbl
+                                           (threadVClock thread0') eff races'
           trace <- schedule thread'
                             simstate{ races = races',
                                       control = control',
@@ -567,9 +677,7 @@ scheduleAction
                   SimPORTrace time tid tstep tlbl (EventMask maskst') $
                   traceMany [ (time, tid, tstep, tlbl, EventMask MaskedUninterruptible)
                             | needMask ] $
-                  SimPORTrace time tid tstep tlbl (EventEffect (threadVClock thread0') eff) $
-                  SimPORTrace time tid tstep tlbl (EventRaces races') $
-                  trace)
+                  traceStepEvents evs trace)
 
         (Left isMain, timers'', locks)
           -- We unwound and did not find any suitable exception handler, so we
@@ -579,15 +687,19 @@ scheduleAction
                 -- the step which raises the exception can race with earlier
                 -- steps, e.g. with the `throwTo` which threw it
                 races'  = updateRaces thread simstate
+                !evs    = stepEvents simstate time tid tstep tlbl vClock effect races'
             -- An unhandled exception in the main thread terminates the program
             return (SimPORTrace time tid tstep tlbl (EventThrow e) $
                     SimPORTrace time tid tstep tlbl (EventThreadUnhandled e) $
-                    SimPORTrace time tid tstep tlbl (EventEffect vClock effect) $
-                    SimPORTrace time tid tstep tlbl (EventRaces races') $
+                    traceStepEvents evs $
                     traceFinalRacesFound simstate { threads = Map.insert tid thread' threads,
                                                     races   = races' } $
                     TraceMainException time (Labelled tid tlbl) e
-                                       (labelledThreads (programThreads threads)))
+                                       ( labelledThreads
+                                       . Map.filter (not . isThreadDone)
+                                       . programThreads
+                                       $ threads
+                                       ))
 
           | otherwise -> do
             -- An unhandled exception in any other thread terminates the thread.
@@ -969,10 +1081,14 @@ scheduleAction
                                 }
             (vClockTgt,
              wakeUpEffect,
-             willBlock) = (threadVClock t,
-                           if isThreadBlocked t then wakeupEffects [tid'] else mempty,
-                           not (threadInterruptible t || isThreadDone t))
-              where Just t = Map.lookup tid' threads
+             willBlock) = case Map.lookup tid' threads of
+              Just t  -> (threadVClock t,
+                          if isThreadBlocked t then wakeupEffects [tid'] else mempty,
+                          not (threadInterruptible t || isThreadDone t))
+              -- the target finished before the current window
+              Nothing -> (Map.findWithDefault bottomVClock tid' finishedVClocks,
+                          mempty,
+                          False)
 
             -- If the exception interrupts a blocked transaction, this step
             -- races with writes to the `TVar`s the transaction waits on: if
@@ -1105,7 +1221,15 @@ scheduleAction
                 simstate'@SimState { threads = threads' }
                            = snd (unblockThreads False vClock [tid'] simstate0)
                 threads''  = Map.adjust adjustTarget tid' threads'
-                simstate'' = simstate' { threads = threads'' }
+                -- if the target finished before the current window, record
+                -- the clock `adjustTarget` would give it
+                finishedVClocks'
+                  | tid' `Map.member` threads'
+                  = finishedVClocks
+                  | otherwise
+                  = Map.insertWith leastUpperBoundVClock tid' vClock finishedVClocks
+                simstate'' = simstate' { threads         = threads''
+                                       , finishedVClocks = finishedVClocks' }
 
             -- We yield at this point because the target thread may be higher
             -- priority, so this should be a step for race detection.
@@ -1168,14 +1292,17 @@ deschedule Yield thread@Thread { threadId     = tid,
         runqueue'      = insertThread thread' runqueue
         threads'       = Map.insert tid thread' threads
         control'       = advanceControl (threadStepId thread) control
-        races'         = updateRaces thread simstate in
+        races'         = updateRaces thread simstate
+        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races'
+        -- `reschedule` always needs the new state, so evaluate it here: the
+        -- lazy `reschedule simstate'` argument of `<$>` then holds its
+        -- evaluated fields, not everything needed to compute them.
+        !simstate'     = simstate { runqueue = runqueue',
+                                    threads  = threads',
+                                    races    = races',
+                                    control  = control' } in
 
-    SimPORTrace time tid tstep tlbl (EventEffect vClock eff) .
-    SimPORTrace time tid tstep tlbl (EventRaces races') <$>
-    reschedule simstate { runqueue = runqueue',
-                          threads  = threads',
-                          races    = races',
-                          control  = control' }
+    traceStepEvents evs <$> reschedule simstate'
 
 deschedule Interruptable thread@Thread { threadMasking = Unmasked
                                        , threadThrowTo = _ : _ }
@@ -1195,17 +1322,18 @@ deschedule Interruptable thread0@Thread{threadId      = tid,
     -- Either way, just carry on.
     -- Record a step, though, in case on replay there is an async exception.
     let -- if it is unmasked, the thread checked its pending async exceptions
-        thread | maskst == Unmasked = checkPendingThrowTo thread0
-               | otherwise          = thread0
+        !thread | maskst == Unmasked = checkPendingThrowTo thread0
+                | otherwise          = thread0
         vClock         = threadVClock thread
         (thread', eff) = stepThread thread
-        races' = updateRaces thread simstate in
+        races' = updateRaces thread simstate
+        !evs   = stepEvents simstate time tid tstep tlbl vClock eff races'
+        -- As in the `Yield` case: `schedule` always needs the new state, so
+        -- build it here rather than in the lazy argument of `<$>`.
+        !simstate' = simstate{ races   = races',
+                               control = advanceControl (threadStepId thread) control } in
 
-    SimPORTrace time tid tstep tlbl (EventEffect vClock eff) .
-    SimPORTrace time tid tstep tlbl (EventRaces races') <$>
-    schedule thread'
-             simstate{ races   = races',
-                       control = advanceControl (threadStepId thread) control }
+    traceStepEvents evs <$> schedule thread' simstate'
 
 deschedule (Blocked _blockedReason) thread@Thread { threadId      = tid
                                                   , threadStep    = tstep
@@ -1233,21 +1361,24 @@ deschedule (Blocked blockedReason) thread@Thread{ threadId      = tid,
         -- a blocking operation is an interruptible point, unless the thread is
         -- `MaskedUninterruptible`: the thread checked its pending async
         -- exceptions (there are none, see the previous clause)
-        thread1 | maskst /= MaskedUninterruptible = checkPendingThrowTo thread0
-                | otherwise                       = thread0
+        !thread1 | maskst /= MaskedUninterruptible = checkPendingThrowTo thread0
+                 | otherwise                       = thread0
         vClock         = threadVClock thread1
         (thread', eff) = stepThread thread1
         threads'       = Map.insert (threadId thread') thread' threads
-        races'         = updateRaces thread1 simstate in
+        races'         = updateRaces thread1 simstate
+        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races'
+        -- As in the `Yield` case: `reschedule` always needs the new state, so
+        -- build it here rather than in the lazy argument of `<$>`.
+        !simstate'     = simstate { threads = threads',
+                                    races   = races',
+                                    control = advanceControl (threadStepId thread1) control } in
 
-    SimPORTrace time tid tstep tlbl (EventEffect vClock eff) .
-    SimPORTrace time tid tstep tlbl (EventRaces races') <$>
-    reschedule simstate { threads = threads',
-                          races   = races',
-                          control = advanceControl (threadStepId thread1) control }
+    traceStepEvents evs <$> reschedule simstate'
 
 deschedule Terminated thread0@Thread { threadId = tid, threadStep = tstep, threadLabel = tlbl }
-                               simstate@SimState{ curTime = time, control } = do
+                               simstate@SimState{ curTime = time, control,
+                                                  finishedThreads } = do
     -- This thread is done. If there are other threads blocked in a
     -- ThrowTo targeted at this thread then we can wake them up now: the thread
     -- checked its pending async exceptions.
@@ -1261,24 +1392,27 @@ deschedule Terminated thread0@Thread { threadId = tid, threadStep = tstep, threa
         effect'        = effect <> wakeupEffects unblocked
         (thread', eff) = stepThread $ thread { threadStatus = ThreadDone,
                                                threadEffect = effect' }
-        -- We must keep terminated threads in the state to preserve their
-        -- vector clocks, which matters when other threads throwTo them.  But
-        -- no thread can throw to a thread which fires a timer, as its thread
-        -- id is not exposed (see `forkTimerThreads`), and keeping them would
-        -- make every simulation step slower as more timers fire.
-        threads' | isTimerThreadId tid = threads
-                 | otherwise           = Map.insert tid thread' threads
+        -- We keep terminated threads until the race window ends, to preserve
+        -- their vector clocks, which matters when other threads throwTo them
+        -- (see `finishedVClocks` and `startRaceWindow`).  But no thread can
+        -- throw to a thread which fires a timer, as its thread id is not
+        -- exposed (see `forkTimerThreads`).
+        (threads', finishedThreads')
+          | isTimerThreadId tid = (threads, finishedThreads)
+          | otherwise           = ( Map.insert tid thread' threads
+                                  , tid : finishedThreads )
         races'         = threadTerminatesRaces tid $ updateRaces thread { threadEffect = effect' } simstate
-    !trace <- reschedule simstate' { races   = races',
-                                     control = advanceControl (threadStepId thread) control,
-                                     threads = threads' }
+        !evs           = stepEvents simstate time tid tstep tlbl vClock eff races'
+    !trace <- reschedule simstate' { races           = races',
+                                     control         = advanceControl (threadStepId thread) control,
+                                     threads         = threads',
+                                     finishedThreads = finishedThreads' }
     return $ traceMany
                -- TODO: step
                [ (time, tid', (-1), tlbl', EventThrowToWakeup)
                | tid' <- unblocked
                , let tlbl' = lookupThreadLabel tid' threads ]
-          $ SimPORTrace time tid tstep tlbl (EventEffect vClock eff)
-          $ SimPORTrace time tid tstep tlbl (EventRaces races')
+          $ traceStepEvents evs
             trace
 
 deschedule Sleep thread@Thread { threadId = tid , threadEffect = effect' }
@@ -1332,10 +1466,11 @@ schedulePendingThrowToAndDeschedule thread0
                          }
         (unblocked,
          simstate') = unblockThreads False vClock [l_labelled tid'] simstate
+        !ev = effectEvent simstate time tid tstep tlbl vClock effect'
     -- the thread is stepped when we Yield
     !trace <- deschedule Yield thread' simstate'
     return $ SimPORTrace time tid tstep tlbl (EventThrowToUnmasked tid')
-           $ SimPORTrace time tid tstep tlbl (EventEffect vClock effect')
+           $ Trace.Cons ev
            -- TODO: step
            $ traceMany [ (time, tid'', (-1), tlbl'', EventThrowToWakeup)
                        | tid'' <- unblocked
@@ -1373,6 +1508,30 @@ checkPendingThrowTo t@Thread { threadId, threadVClock, threadPendingVClock, thre
       }
 
 
+-- | Start a new race window.  Races never span one: the races of the
+-- previous window must be reported before (see `traceFinalRacesFound`).
+--
+-- The vector clocks of the previous windows are stale (see `VectorClock`), and
+-- so are those of the finished threads, which are kept only for their clocks:
+-- they are dropped (see `finishedVClocks`).
+--
+-- TODO: Preserve access to a finished thread's label while its `ThreadId` is
+-- held, as GHC does.  Once a time advance prunes the thread, `threadLabel`
+-- returns `Nothing` and `labelThread` silently ignores updates.
+-- https://github.com/IntersectMBO/io-sim/issues/280
+--
+-- Every reset of `races` must go through this function.
+--
+startRaceWindow :: SimState s a -> SimState s a
+startRaceWindow simstate@SimState { threads, clockEpoch, finishedThreads } =
+    simstate { races           = noRaces
+             , clockEpoch      = succ clockEpoch
+             , threads         = List.foldl' (flip Map.delete) threads finishedThreads
+             , finishedVClocks = Map.empty
+             , finishedThreads = []
+             }
+
+
 -- Choose the next thread to run.
 reschedule :: SimState s a -> ST s (SimTrace a)
 
@@ -1387,7 +1546,7 @@ reschedule simstate@SimState { threads, control = control@(ControlFollow ((tid,_
 
 reschedule simstate@SimState { runqueue, threads,
                                control = control@(ControlFollow ((tid,tstep):_) _),
-                               curTime = time } =
+                               curTime = time, clockEpoch } =
     fmap (SimPORTrace time tid tstep Nothing (EventReschedule control)) $
     invariant Nothing simstate $
     let thread = threads Map.! tid in
@@ -1400,17 +1559,18 @@ reschedule simstate@SimState { runqueue, threads,
            ++ "  actual step: "++show (threadStep thread)++"\n"
            ++ "Thread:\n" ++ show thread ++ "\n"
     else
-    let !simstate' = simstate { runqueue = PSQ.delete (Down tid) runqueue
+    let !thread'   = refreshVClock clockEpoch thread
+        !simstate' = simstate { runqueue = PSQ.delete (Down tid) runqueue
                               , threads  = Map.delete tid threads }
-    in schedule thread simstate'
+    in schedule thread' simstate'
 
 -- When there is no current running thread but the runqueue is non-empty then
 -- schedule the next one to run.
-reschedule simstate@SimState{ runqueue, threads }
+reschedule simstate@SimState{ runqueue, threads, clockEpoch }
     | Just (Down !tid, _, _, runqueue') <- PSQ.minView runqueue =
     invariant Nothing simstate $
 
-    let !thread    = threads Map.! tid
+    let !thread    = refreshVClock clockEpoch (threads Map.! tid)
         !simstate' = simstate { runqueue = runqueue'
                               , threads  = Map.delete tid threads }
     in schedule thread simstate'
@@ -1427,7 +1587,11 @@ reschedule simstate@SimState{ threads, timers, curTime = time, races } =
     -- important to get all events that expire at this time
     case removeMinimums timers of
       Nothing -> return (traceFinalRacesFound simstate $
-                         TraceDeadlock time (labelledThreads (programThreads threads)))
+                         TraceDeadlock time ( labelledThreads
+                                            . Map.filter (not . isThreadDone)
+                                            . programThreads
+                                            $ threads
+                                            ))
 
       Just (tmids, time', fired, timers') -> assert (time' >= time) $ do
 
@@ -1439,7 +1603,7 @@ reschedule simstate@SimState{ threads, timers, curTime = time, races } =
         -- all open races will be completed and reported at this time
         !simstate'' <- forkTimerThreads (zip tmids fired)
                    =<< forkTimeoutInterruptThreads timeoutExpired
-                                                   simstate { races = noRaces }
+                                                   (startRaceWindow simstate)
         !trace <- reschedule simstate'' { curTime = time'
                                         , timers  = timers' }
         let traceEntries =
@@ -1474,11 +1638,14 @@ unblockThreads :: forall s a.
 unblockThreads !onlySTM vClock wakeup simstate@SimState {runqueue, threads} =
     -- To preserve our invariants (that threadBlocked is correct)
     -- we update the runqueue and threads together here
-    ( unblockedIds
-    , simstate { runqueue = foldr insertThread runqueue unblocked,
-                 threads  = threads'
-               })
+    (unblockedIds, simstate')
   where
+    -- Built eagerly: every caller uses the new state, and a lazy one would
+    -- hold all the fields of `simstate`.
+    !simstate' = simstate { runqueue = foldr insertThread runqueue unblocked,
+                            threads  = threads'
+                          }
+
     -- can only unblock if the thread exists and is blocked (not running)
     unblocked :: [Thread s a]
     !unblocked = [ thread
@@ -1837,16 +2004,20 @@ runSimTraceST :: forall s a. IOSim s a -> ST s (SimTrace a)
 runSimTraceST mainAction =
     controlSimTraceST
       Nothing
+      0
       ControlDefault
       (const False)
       mainAction
 
 controlSimTraceST :: Maybe Int
+                  -> Int
+                  -- ^ debug level, see `explorationDebugLevel`; at 2 or more
+                  -- the trace contains `EventRaces`
                   -> ScheduleControl
                   -> (Maybe ThreadLabel -> Bool)
                   -> IOSim s a
                   -> ST s (SimTrace a)
-controlSimTraceST limit control racyByLabel mainAction =
+controlSimTraceST limit debugLevel control racyByLabel mainAction =
   SimPORTrace (curTime initialState)
               threadId
               0
@@ -1855,7 +2026,8 @@ controlSimTraceST limit control racyByLabel mainAction =
   <$> schedule mainThread initialState { control  = control,
                                          control0 = control,
                                          perStepTimeLimit = limit,
-                                         racyByLabel
+                                         racyByLabel,
+                                         traceDebug = debugLevel >= 2
                                        }
   where
     threadLabel = Just "main"
@@ -2336,7 +2508,7 @@ racingSteps s s' =
      -- steps which belong to the same thread cannot race
   && stepThreadId s /= stepThreadId s'
      -- if s wakes up s' then s and s' cannot race
-  && stepThreadId s' `notElem` effectWakeup (stepEffect s)
+  && stepThreadId s' `Set.notMember` effectWakeup (stepEffect s)
      -- s effects races with s' effects or either one throws to the other
   && (  stepEffect s `racingEffects` stepEffect s'
      || throwsTo s s'
@@ -2363,7 +2535,7 @@ racingSteps s s' =
         -- simulation.  Recording changes of the masking state and of the
         -- handlers, termination and output as effects would avoid some of the
         -- reversals which do not.
-        throwsTo s1 s2 = stepThreadId s2 `elem` effectThrows (stepEffect s1)
+        throwsTo s1 s2 = stepThreadId s2 `Set.member` effectThrows (stepEffect s1)
 
         -- s cancels a pending async exception of the thread of s', which
         -- checks its pending async exceptions in s': if s' runs first, the
@@ -2411,10 +2583,24 @@ stepThread thread@Thread { threadId     = tid,
 -- the "complete" category, but only if there are some steps racing
 -- with it.
 updateRaces :: Thread s a -> SimState s a -> Races
+updateRaces Thread { threadId = tid }
+            SimState{ races = races@Races { activeRaces = [] } }
+  | isNotRacyThreadId tid
+  -- There is nothing to update, and a step of a non-racy thread does not race,
+  -- so its vector clock is not forced (see `refreshVClock`).
+  = races
+
 updateRaces thread@Thread { threadId = tid }
-            SimState{ control, threads, races = races@Races { activeRaces } } =
+            SimState{ control, threads,
+                      races = races@Races { activeRaces, stepLog, stepLogLength } } =
     let
-        newStep@Step{ stepEffect = newEffect } = currentStep thread
+        !newStep@Step{ stepEffect = newEffect } = currentStep thread
+
+        -- The new step follows all the `activeRaces`.
+        racesLogged
+          | null activeRaces = races
+          | otherwise        = races { stepLog       = newStep : stepLog,
+                                       stepLogLength = stepLogLength + 1 }
 
         concurrent0 =
           Map.keysSet (Map.filter (\t -> not (isThreadDone t)
@@ -2422,9 +2608,11 @@ updateRaces thread@Thread { threadId = tid }
                                          effectForks newEffect
                                   ) threads)
 
-        -- A new step to add to the `activeRaces` list.
-        newStepInfo :: Maybe StepInfo
-        !newStepInfo | isNotRacyThreadId tid = Nothing
+        -- A new step to add to the `activeRaces` list, given the
+        -- `stepLogLength` after it.
+        newStepInfo :: Int -> Maybe StepInfo
+        newStepInfo logStart
+                     | isNotRacyThreadId tid = Nothing
                        -- non-racy threads do not race
 
                      | Set.null concurrent   = Nothing
@@ -2440,6 +2628,7 @@ updateRaces thread@Thread { threadId = tid }
                                stepInfoControl    = control,
                                stepInfoConcurrent = concurrent,
                                stepInfoNonDep     = [],
+                               stepInfoLogStart   = logStart,
                                stepInfoRaces      = []
                              }
           where
@@ -2459,11 +2648,13 @@ updateRaces thread@Thread { threadId = tid }
             newStep' | isBlocking = newStep { stepEffect = newEffect { effectReads = Set.empty } }
                      | otherwise  = newStep
 
-        -- Used to update each `StepInfo` in `activeRaces`.
-        updateStepInfo :: StepInfo -> StepInfo
+        -- Used to update each `StepInfo` in `activeRaces`: `Nothing` if it does
+        -- not change.  Whether `newStep` happened after its step is not
+        -- recorded here: the steps which did not are found in the `stepLog`
+        -- when it is retired (see `retireStepInfo`).
+        updateStepInfo :: StepInfo -> Maybe StepInfo
         updateStepInfo stepInfo@StepInfo { stepInfoStep       = step,
                                            stepInfoConcurrent = concurrent,
-                                           stepInfoNonDep,
                                            stepInfoRaces  } =
           -- if this step depends on the previous step, or is not concurrent,
           -- then any threads that it wakes up become non-concurrent also.
@@ -2471,19 +2662,13 @@ updateRaces thread@Thread { threadId = tid }
 
               -- `step` happened before `newStep` (`newStep` happened after
               -- `step`)
-              happensBefore   = step `happensBeforeStep` newStep
+              happensBefore   = step `happensBeforeStep` newStep in
 
-              !stepInfoNonDep'
-                -- `newStep` happened after `step`
-                | happensBefore =           stepInfoNonDep
-                -- `newStep` did not happen after `step`
-                | otherwise     = newStep : stepInfoNonDep in
-
-          if tid `notElem` concurrent
-            then let
-                  in stepInfo { stepInfoConcurrent = lessConcurrent
-                              , stepInfoNonDep     = stepInfoNonDep'
-                              }
+          if tid `Set.notMember` concurrent
+            -- `lessConcurrent` is a subset of `concurrent`
+            then if Set.size lessConcurrent == Set.size concurrent
+                   then Nothing
+                   else Just stepInfo { stepInfoConcurrent = lessConcurrent }
 
             -- The core of IOSimPOR.  Detect if `newStep` is racing with any
             -- previous steps and update each `StepInfo`.
@@ -2510,40 +2695,100 @@ updateRaces thread@Thread { threadId = tid }
                                    = newStep : stepInfoRaces
                        | otherwise =           stepInfoRaces
 
-            in stepInfo { stepInfoConcurrent = effectForks newEffect
-                                               `Set.union` concurrent',
-                          stepInfoNonDep     = stepInfoNonDep',
-                          stepInfoRaces      = stepInfoRaces'
-                        }
+            in if    not happensBefore
+                  && not theseStepsRace
+                  && not afterRacingStep
+                  && Set.null (effectForks newEffect)
+                 then Nothing
+                 else Just stepInfo { stepInfoConcurrent = effectForks newEffect
+                                                           `Set.union` concurrent',
+                                      stepInfoRaces      = stepInfoRaces'
+                                    }
 
-        activeRaces' :: [StepInfo]
-        !activeRaces' =
-          case newStepInfo of
-            Nothing ->       updateStepInfo <$> activeRaces
-            Just si -> si : (updateStepInfo <$> activeRaces)
+    in case normalizeRaces updateStepInfo racesLogged of
+         races'@Races { activeRaces = activeRaces', stepLogLength = logStart } ->
+           case newStepInfo logStart of
+             Nothing -> races'
+             -- `si` is concurrent with some threads, so it is active
+             Just si -> races' { activeRaces = si : activeRaces' }
 
-    in normalizeRaces races { activeRaces = activeRaces' }
+
+-- | Update each of the `activeRaces`, and retire the ones which are no longer
+-- concurrent with any thread: into `completeRaces` if some steps race with
+-- them, otherwise they are dropped.  The order of the `activeRaces` is kept,
+-- and the retired ones are put, in order, in front of the `completeRaces`.
+--
+-- `update` gives `Nothing` for a `StepInfo` which does not change.
+--
+-- It runs once for each step, so it is done in a single pass which allocates
+-- only the resulting lists, and keeps the part of the `activeRaces` after the
+-- last `StepInfo` which changes.
+normalizeRaces :: (StepInfo -> Maybe StepInfo) -> Races -> Races
+{-# INLINE normalizeRaces #-}
+normalizeRaces update Races{ activeRaces, completeRaces, stepLog, stepLogLength } =
+    case go activeRaces of
+      -- no step needs the `stepLog` any more
+      ([],     complete, _) -> Races [] complete [] 0
+      (active, complete, _) -> Races active complete stepLog stepLogLength
+  where
+    -- The new active and complete `StepInfo`s, and whether the active ones
+    -- are the given list unchanged.
+    go :: [StepInfo] -> ([StepInfo], [StepInfo], Bool)
+    go [] = ([], completeRaces, True)
+    go stepInfos@(stepInfo : stepInfos') =
+      case go stepInfos' of
+        (active, complete, unchanged) ->
+          case update stepInfo of
+            -- an active `StepInfo` has concurrent threads, so it stays active
+            Nothing ->
+              assert (not (Set.null (stepInfoConcurrent stepInfo))) $
+              if unchanged
+                then (stepInfos,          complete, True)
+                else (stepInfo  : active, complete, False)
+
+            Just stepInfo'@StepInfo { stepInfoConcurrent, stepInfoRaces }
+              | not (Set.null stepInfoConcurrent)
+              -> (stepInfo' : active, complete, False)
+
+              | not (null stepInfoRaces)
+              , !stepInfo'' <- retireStepInfo stepLog stepLogLength stepInfo'
+              -> (active, stepInfo'' : complete, False)
+
+              | otherwise
+              -> (active, complete, False)
 
 
-normalizeRaces :: Races -> Races
-normalizeRaces Races{ activeRaces, completeRaces } =
-  let !activeRaces'   =   filter (not . null . stepInfoConcurrent) activeRaces
-      !completeRaces' = ( filter (not . null . stepInfoRaces)
-                        . filter (null . stepInfoConcurrent)
-                        $ activeRaces
-                        )
-                     ++ completeRaces
-  in Races{ activeRaces   = activeRaces',
-            completeRaces = completeRaces' }
+-- | Retire a step which has races into `completeRaces`: set its
+-- `stepInfoNonDep`, the steps of the `stepLog` which follow it and did not
+-- happen after it.  Every such retirement must go through this function.
+--
+-- It forces the whole list, so that it does not keep the `stepLog` alive.
+retireStepInfo :: [Step] -> Int -> StepInfo -> StepInfo
+retireStepInfo stepLog stepLogLength
+               stepInfo@StepInfo { stepInfoStep = step, stepInfoLogStart } =
+    stepInfo { stepInfoNonDep = nonDep (stepLogLength - stepInfoLogStart) stepLog }
+  where
+    nonDep :: Int -> [Step] -> [Step]
+    nonDep 0 _ = []
+    nonDep n (step' : steps)
+      | step `happensBeforeStep` step'
+      = nonDep (n - 1) steps
+      | otherwise
+      = let !steps' = nonDep (n - 1) steps in step' : steps'
+    nonDep _ [] = error "retireStepInfo: the step log is too short"
 
 
 -- When a thread terminates, we remove it from the concurrent thread
 -- sets of active races.
 threadTerminatesRaces :: IOSimThreadId -> Races -> Races
-threadTerminatesRaces tid races@Races{ activeRaces } =
-  let activeRaces' = [ s{stepInfoConcurrent = Set.delete tid stepInfoConcurrent}
-                     | s@StepInfo{ stepInfoConcurrent } <- activeRaces ]
-  in normalizeRaces $ races{ activeRaces = activeRaces' }
+threadTerminatesRaces tid =
+  normalizeRaces
+    (\s@StepInfo{ stepInfoConcurrent } ->
+      let concurrent' = Set.delete tid stepInfoConcurrent in
+      -- `tid` was not concurrent with the step
+      if Set.size concurrent' == Set.size stepInfoConcurrent
+        then Nothing
+        else Just s { stepInfoConcurrent = concurrent' })
 
 -- We assume that steps do not race with later steps after a quiescent
 -- period. Quiescent periods end when simulated time advances, thus we
@@ -2551,12 +2796,15 @@ threadTerminatesRaces tid races@Races{ activeRaces } =
 -- triggers.
 
 quiescentRaces :: Races -> Races
-quiescentRaces Races{ activeRaces, completeRaces } =
+quiescentRaces Races{ activeRaces, completeRaces, stepLog, stepLogLength } =
   Races{ activeRaces = [],
-         completeRaces = [ s{stepInfoConcurrent = Set.empty}
+         completeRaces = [ retireStepInfo stepLog stepLogLength
+                                          s{stepInfoConcurrent = Set.empty}
                          | s <- activeRaces
                          , not (null (stepInfoRaces s))
-                         ] ++ completeRaces }
+                         ] ++ completeRaces,
+         stepLog       = [],
+         stepLogLength = 0 }
 
 
 --

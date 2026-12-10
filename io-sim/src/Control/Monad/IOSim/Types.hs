@@ -1210,12 +1210,15 @@ data SimEventType
   -- ^ /IOSimPOR/ event: reschedule a thread following the given
   -- `ScheduleControl`
 
-  | EventEffect VectorClock Effect
+  | EventEffect (Maybe VectorClock) Effect
   -- ^ /IOSimPOR/ event: executed effect; Useful for debugging IOSimPOR or
-  -- showing compact information about thread execution.
+  -- showing compact information about thread execution.  The vector clock of
+  -- the step is only included in the trace of an exploration with
+  -- `explorationDebugLevel` 2 or more.
   | EventRaces Races
   -- ^ /IOSimPOR/ event: races.  Races are updated while we execute
-  -- a simulation.  Useful for debugging IOSimPOR.
+  -- a simulation.  Useful for debugging IOSimPOR.  Only in the trace of an
+  -- exploration with `explorationDebugLevel` 2 or more.
   deriving Show
 
 unsafeEvaluateString :: String -> String -> String
@@ -1310,7 +1313,7 @@ ppSimEventType = \case
   EventReschedule a -> "Reschedule " ++ show a
   EventEffect clock eff ->
     concat [ "Effect ",
-             ppVectorClock clock, " ",
+             foldMap (\c -> ppVectorClock c ++ " ") clock,
              ppEffect eff ]
   EventRaces a -> show a
 
@@ -1429,7 +1432,11 @@ data ExplorationOptions = ExplorationOptions{
     --
     -- level 0: don't show any output,
     -- level 1: show simulation trace with discovered schedules
-    -- level 2: show simulation trace with discovered schedules and races
+    -- level 2: show simulation trace with discovered schedules and races;
+    --          the trace also contains `EventRaces` after each step, which
+    --          holds the races as they were then, and the vector clock of
+    --          each step in `EventEffect`, so a trace which is kept (e.g. by
+    --          a test) uses much more memory
     --
     -- NOTE: discovered schedules & races are not exposed to the user in the
     -- callback of `exploreSimTrace` or in the output of `controlSimTrace`.

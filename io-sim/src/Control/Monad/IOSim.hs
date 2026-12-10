@@ -561,11 +561,7 @@ exploreSimTrace optsf mainAction k =
       -- ALERT!!! Impure code: readRaces must be called *after* we have
       -- finished with trace.
       let (readRaces, trace0) = detachTraceRaces (explorationDebugLevel opts)
-                              $ controlSimTrace
-                                  (explorationStepTimelimit opts)
-                                  control
-                                  (explorationRacyByLabel opts)
-                                  mainAction
+                              $ controlSimTraceWith opts control mainAction
           (sleeper,trace) = compareTraces passingTrace trace0
       in   counterexample ("Schedule control: " ++ show control)
          ( counterexample
@@ -676,14 +672,13 @@ replaySimTrace :: forall a test. (Testable test)
                -> Property
 replaySimTrace opts mainAction control k =
   let (_,trace) = detachTraceRaces (explorationDebugLevel opts) $
-                  controlSimTrace (explorationStepTimelimit opts)
-                                  control
-                                  (explorationRacyByLabel opts)
-                                  mainAction
+                  controlSimTraceWith opts control mainAction
   in property (k trace)
 
 -- | Run a simulation using a given schedule.  This is useful to reproduce
 -- failing cases without exploring the races.
+--
+-- The trace does not contain `EventRaces`, see `explorationDebugLevel`.
 --
 controlSimTrace :: forall a.
                    Maybe Int
@@ -699,7 +694,23 @@ controlSimTrace :: forall a.
                 -- ^ a simulation to run
                 -> SimTrace a
 controlSimTrace limit control racyByLabel main =
-    runST (IOSimPOR.controlSimTraceST limit control racyByLabel main)
+    runST (IOSimPOR.controlSimTraceST limit 0 control racyByLabel main)
+
+-- | `controlSimTrace` with the options of an exploration: its
+-- `explorationStepTimelimit`, `explorationRacyByLabel` and
+-- `explorationDebugLevel`.
+--
+controlSimTraceWith :: forall a.
+                       ExplorationOptions
+                    -> ScheduleControl
+                    -> (forall s. IOSim s a)
+                    -> SimTrace a
+controlSimTraceWith opts control main =
+    runST (IOSimPOR.controlSimTraceST (explorationStepTimelimit opts)
+                                      (explorationDebugLevel opts)
+                                      control
+                                      (explorationRacyByLabel opts)
+                                      main)
 
 --
 -- Utils

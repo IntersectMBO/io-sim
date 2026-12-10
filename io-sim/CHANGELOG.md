@@ -18,6 +18,15 @@
   `Eq`, `Ord` and `Show` agree with the derived ones of the old data type, but
   its `Generic` representation and its hashes are different.  Path elements
   and timer numbers must be in `[-(2^31 - 1), 2^31 - 1]`.
+* `IOSimPOR` puts `EventRaces` in the trace only when exploring with
+  `explorationDebugLevel` 2 or more, and never in the trace of
+  `controlSimTrace`.  Each one held the races as they were after a step, so
+  a test which kept the trace kept all of them, which doubled the memory of
+  an exploration.  Tests which cut a trace after a number of events now
+  cover more steps of the simulation.
+* `EventEffect` holds a `Maybe VectorClock`: `IOSimPOR` puts the vector clock
+  of a step in the trace only when exploring with `explorationDebugLevel` 2
+  or more.  A test which kept the trace kept a vector clock for every step.
 
 ### Non-breaking changes
 
@@ -111,6 +120,16 @@
   (`RacyTimerThreadId is 0` when racy), and each one runs one step, numbered
   by the step of `is` which called `threadDelay`.  Traces show them as
   `Timer [is]#0` (`Timer {is}#0`), with label "thread delay timer".
+* `IOSimPOR`: vector clocks only record the steps since the last time
+  advance, which is as far as races go.  Before, every thread which ever ran
+  stayed in the clocks, so exploring a program which fires many timeouts
+  slowed down quadratically: each fired `timeout` forks a thread to throw its
+  exception.  The trace shows the shorter clocks.
+* `IOSimPOR` drops finished threads when the time advances.  Before, it kept
+  them all, and every step went through them, so a program which forks many
+  threads, e.g. one which fires many timeouts, slowed down quadratically.
+  `TraceDeadlock` and `TraceMainException` no longer list finished threads,
+  as in `IOSim`.
 
 ## 1.11.0.0
 

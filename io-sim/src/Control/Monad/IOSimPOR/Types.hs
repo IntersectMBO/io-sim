@@ -42,7 +42,7 @@ data Effect = Effect {
     effectReads          :: !(Set (Labelled TVarId)),
     effectWrites         :: !(Set (Labelled TVarId)),
     effectForks          :: !(Set IOSimThreadId),
-    effectThrows         :: ![IOSimThreadId],
+    effectThrows         :: !(Set IOSimThreadId),
     effectWakeup         :: !(Set IOSimThreadId),
     -- | Threads whose pending async exceptions changed, because a thread
     -- blocked in `throwTo` to them was interrupted, which cancelled its
@@ -65,7 +65,7 @@ ppEffect Effect { effectReads, effectWrites, effectForks, effectThrows, effectWa
            [ "reads = "  ++ ppList (ppLabelled show) (Set.toList effectReads)  | not (null effectReads)  ]
         ++ [ "writes = " ++ ppList (ppLabelled show) (Set.toList effectWrites) | not (null effectWrites) ]
         ++ [ "forks = "  ++ ppList ppIOSimThreadId (Set.toList effectForks)    | not (null effectForks)  ]
-        ++ [ "throws = " ++ ppList ppIOSimThreadId             effectThrows    | not (null effectThrows) ]
+        ++ [ "throws = " ++ ppList ppIOSimThreadId (Set.toList effectThrows)   | not (null effectThrows) ]
         ++ [ "wakeup = " ++ ppList ppIOSimThreadId (Set.toList effectWakeup)   | not (null effectWakeup) ]
         ++ [ "cancels pending = " ++ ppList ppIOSimThreadId (Set.toList effectCancelsPending)
            | not (null effectCancelsPending) ]
@@ -76,10 +76,10 @@ ppEffect Effect { effectReads, effectWrites, effectForks, effectThrows, effectWa
 
 instance Semigroup Effect where
   Effect r w s ts wu cp chp <> Effect r' w' s' ts' wu' cp' chp' =
-    Effect (r <> r') (w <> w') (s <> s') (ts ++ ts') (wu <> wu') (cp <> cp') (chp <> chp')
+    Effect (r <> r') (w <> w') (s <> s') (ts <> ts') (wu <> wu') (cp <> cp') (chp <> chp')
 
 instance Monoid Effect where
-  mempty = Effect Set.empty Set.empty Set.empty [] Set.empty Set.empty Set.empty
+  mempty = Effect Set.empty Set.empty Set.empty Set.empty Set.empty Set.empty Set.empty
 
 --
 -- Effect smart constructors
@@ -95,7 +95,7 @@ forkEffect :: IOSimThreadId -> Effect
 forkEffect tid = mempty{effectForks = Set.singleton tid}
 
 throwToEffect :: IOSimThreadId -> Effect
-throwToEffect tid = mempty{ effectThrows = [tid] }
+throwToEffect tid = mempty{ effectThrows = Set.singleton tid }
 
 wakeupEffects :: [IOSimThreadId] -> Effect
 wakeupEffects tids = mempty{effectWakeup = Set.fromList tids}
@@ -126,10 +126,10 @@ onlyReadEffect e = e { effectReads         = effectReads mempty
 -- `racingSteps`.
 --
 racingEffects :: Effect -> Effect -> Bool
-racingEffects e e' =
+racingEffects !e !e' =
 
        -- both effects throw to the same threads
-       effectThrows e `intersectsL` effectThrows e'
+       effectThrows e `intersects` effectThrows e'
 
        -- concurrent reads & writes of the same TVars
     || effectReads  e `intersects`  effectWrites e'
@@ -141,19 +141,18 @@ racingEffects e e' =
        -- one effect wakes up a thread which the other one throws to: the
        -- order decides if the exception finds the thread blocked, hence
        -- interruptible even if it is masked
-    || effectWakeup e  `intersectsSL` effectThrows e'
-    || effectWakeup e' `intersectsSL` effectThrows e
+    || effectWakeup e  `intersects` effectThrows e'
+    || effectWakeup e' `intersects` effectThrows e
 
   where
+    -- `Set.disjoint` returns `True` when either set is empty, but it is not an
+    -- INLINABLE function, so check for empty sets here to avoid the call: most
+    -- effect sets are empty.
+    -- https://github.com/haskell/containers/pull/1285
     intersects :: Ord a => Set a -> Set a -> Bool
-    intersects a b = not $ a `Set.disjoint` b
-
-    intersectsL :: Eq a => [a] -> [a] -> Bool
-    intersectsL a b = not $ null $ a `List.intersect` b
-
-    intersectsSL :: Ord a => Set a -> [a] -> Bool
-    intersectsSL a b = any (`Set.member` a) b
-
+    intersects a b = not (Set.null a)
+                  && not (Set.null b)
+                  && not (a `Set.disjoint` b)
 
 ---
 --- Schedules
@@ -245,8 +244,13 @@ data StepInfo = StepInfo {
     stepInfoConcurrent :: !(Set IOSimThreadId),
 
     -- | Steps following this one that did not happen after it
-    -- (in reverse order).
+    -- (in reverse order).  Only set when the step is retired with races, into
+    -- `completeRaces`: while it is active, they are in `stepLog`.
     stepInfoNonDep     :: ![Step],
+
+    -- | The `stepLogLength` after this step: the steps following it are the
+    -- first @stepLogLength - stepInfoLogStart@ steps of `stepLog`.
+    stepInfoLogStart   :: !Int,
 
     -- | Later steps that race with `stepInfoStep`.
     stepInfoRaces      :: ![Step]
@@ -267,9 +271,17 @@ data Races = Races {
     activeRaces   :: ![StepInfo],
 
     -- | These steps cannot be concurrent with future steps.
-    completeRaces :: ![StepInfo]
+    completeRaces :: ![StepInfo],
+
+    -- | The steps since the oldest of the `activeRaces` (in reverse order):
+    -- shared by all of them, rather than each keeping the steps which did not
+    -- happen after it.  It is empty when there are no `activeRaces`.
+    stepLog       :: ![Step],
+
+    -- | The length of `stepLog`.
+    stepLogLength :: !Int
   }
   deriving Show
 
 noRaces :: Races
-noRaces = Races [] []
+noRaces = Races [] [] [] 0
